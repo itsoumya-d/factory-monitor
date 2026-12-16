@@ -36,7 +36,10 @@ fn validate(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
         return if values.iter().any(|v| v == value) {
             Ok(())
         } else {
-            Err(format!("{path}: value {value} not in enum [{}]", list_of(values)))
+            Err(format!(
+                "{path}: value {value} not in enum [{}]",
+                list_of(values)
+            ))
         };
     }
     match schema.get("type").and_then(Value::as_str) {
