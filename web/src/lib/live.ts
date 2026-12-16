@@ -29,6 +29,8 @@ export interface LiveState {
   health: Map<string, CameraHealth>;
   labels: { frame_id: string; ts: string; zone_id: string }[];
   peek(zoneId: string): ZoneLive | null;
+  /** Add empty placeholder cards for zones not yet seen (immutable update). */
+  ensureZones(zoneIds: string[]): void;
   stale(): boolean;
 }
 
@@ -96,7 +98,7 @@ export interface UseLiveStore {
   api: LiveApi;
 }
 
-const useLiveBase = create<LiveState>(() => ({
+const useLiveBase = create<LiveState>((set, get) => ({
   connected: false,
   attempts: 0,
   lastMessageAt: 0,
@@ -108,10 +110,19 @@ const useLiveBase = create<LiveState>(() => ({
   health: new Map(),
   labels: [],
   peek(zoneId) {
-    return zoneOf(this.counts, zoneId);
+    return get().counts.get(zoneId) ?? null;
+  },
+  ensureZones(zoneIds) {
+    set((s) => {
+      if (zoneIds.every((id) => s.counts.has(id))) return s;
+      const counts = new Map(s.counts);
+      for (const id of zoneIds) zoneOf(counts, id);
+      return { counts };
+    });
   },
   stale() {
-    return this.lastMessageAt !== 0 && Date.now() - this.lastMessageAt > STALE_AFTER_MS;
+    const s = get();
+    return s.lastMessageAt !== 0 && Date.now() - s.lastMessageAt > STALE_AFTER_MS;
   },
 }));
 
