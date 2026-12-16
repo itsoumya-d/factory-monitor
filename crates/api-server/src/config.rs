@@ -27,7 +27,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
+            bind: SocketAddr::from(([127, 0, 0, 1], 8080)),
             database_url: None,
             webhook_secret: None,
             api_key: None,
@@ -92,6 +92,16 @@ mod tests {
         assert_eq!(cfg.roi_body_cap_bytes, 2 * 1024 * 1024, "2 MB for rois");
         assert_eq!(cfg.ws_capacity, 4096, "broadcast capacity docs/10 §3");
         assert_eq!(cfg.daily_usd_cap, 15.0, "docs/09 §6 spend cap default");
+    }
+
+    #[test]
+    fn default_bind_is_loopback_only() {
+        // The server is unauthenticated unless SHADO_API_KEY is set, so the
+        // default must not listen on every interface. Containers opt in
+        // with SHADO_BIND=0.0.0.0:8080.
+        let cfg = Config::default();
+        assert!(cfg.bind.ip().is_loopback(), "default bind {}", cfg.bind);
+        assert_eq!(cfg.bind.port(), 8080);
     }
 
     #[test]

@@ -15,6 +15,7 @@ services:
   engine:
     image: registry/shado/engine:${TAG}
     env_file: .env.production
+    environment: { SHADO_BIND: "0.0.0.0:8080" }   # default is 127.0.0.1:8080
     deploy: { resources: { reservations: { devices: [{ driver: nvidia, count: 1, capabilities: [gpu] }] } } }
     volumes: [ "./config:/app/config:ro", "data:/app/data" ]
     restart: unless-stopped

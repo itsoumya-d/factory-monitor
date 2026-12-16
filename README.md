@@ -167,7 +167,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo deny check                # licenses + advisories + bans + sources
 
-cargo run -p api-server         # axum on 0.0.0.0:8080; falls back to an
+cargo run -p api-server         # axum on 127.0.0.1:8080; falls back to an
                                 # in-memory repo when DATABASE_URL is unset
 rustup target add wasm32-unknown-unknown
 cargo check --target wasm32-unknown-unknown -p spatial-studio-ui   # shell compile gate
@@ -177,7 +177,7 @@ Config (`crates/api-server/src/config.rs`), priority CLI > env > defaults:
 
 | Env | Effect |
 |-----|-------|
-| `SHADO_BIND` | socket address, default `0.0.0.0:8080` |
+| `SHADO_BIND` | socket address, default `127.0.0.1:8080` (set `0.0.0.0:8080` in a container) |
 | `DATABASE_URL` | Postgres/TimescaleDB; unset → in-memory repo |
 | `SHADO_API_KEY` | ≥16 bytes; enables auth on mutating routes + snapshot exports |
 | `WEBHOOK_SECRET` | ≥16 bytes; outbound HMAC-SHA256 signing (`docs/13 §7`) |
