@@ -250,3 +250,8 @@ Plus, in `--features itest` land, the acceptance suites: **`rl_ml_pipeline`** (R
 | Follow build/merge workflow | `docs/15-build-workflow.md` |
 | Read the universal-platform charter | `docs/16-universal-platform.md` |
 | Read the 5-layer platform spec | `docs/17-universal-spatial-platform.md` |
+
+## Cross-Repo Real-Time Zone Gate ()
+
+The public  contract () feeds [](https://github.com/itsoumya-d/govpass) via  ([PR #48](https://github.com/itsoumya-d/govpass/pull/48)), gating zone snapshots on confidence, occlusion ratio, and non-negative net totals.
+Run end to end from :  (exit , exact  conservation).
