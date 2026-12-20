@@ -251,7 +251,7 @@ Plus, in `--features itest` land, the acceptance suites: **`rl_ml_pipeline`** (R
 | Read the universal-platform charter | `docs/16-universal-platform.md` |
 | Read the 5-layer platform spec | `docs/17-universal-spatial-platform.md` |
 
-## Cross-Repo Real-Time Zone Gate ()
+## Cross-Repo Real-Time Zone Gate (`govpass`)
 
-The public  contract () feeds [](https://github.com/itsoumya-d/govpass) via  ([PR #48](https://github.com/itsoumya-d/govpass/pull/48)), gating zone snapshots on confidence, occlusion ratio, and non-negative net totals.
-Run end to end from :  (exit , exact  conservation).
+The public `GET /api/v1/zones/{zone_id}/counts` contract (`AggregatedCounts`) feeds [`govpass`](https://github.com/itsoumya-d/govpass) via `integrations/factory-monitor/adapter.ts` ([PR #48](https://github.com/itsoumya-d/govpass/pull/48)), gating zone snapshots on confidence, occlusion ratio, and non-negative net totals.
+Run end to end from `govpass`: `node integrations/factory-monitor/example.mjs` (exit `0`, exact `zonesIn = approved + flagged` conservation).
