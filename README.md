@@ -255,3 +255,8 @@ Plus, in `--features itest` land, the acceptance suites: **`rl_ml_pipeline`** (R
 
 The public `GET /api/v1/zones/{zone_id}/counts` contract (`AggregatedCounts`) feeds [`govpass`](https://github.com/itsoumya-d/govpass) via `integrations/factory-monitor/adapter.ts` ([PR #48](https://github.com/itsoumya-d/govpass/pull/48)), gating zone snapshots on confidence, occlusion ratio, and non-negative net totals.
 Run end to end from `govpass`: `node integrations/factory-monitor/example.mjs` (exit `0`, exact `zonesIn = approved + flagged` conservation).
+
+## Cross-Repo Azure Deployment Gate (`cloud-workspace-preflight`)
+
+The public `/healthz`, `/readyz`, `/api/v1/lifecycle`, and `/api/v1/ops/metrics` contracts integrate with [`cloud-workspace-preflight`](https://github.com/itsoumya-d/cloud-workspace-preflight) via `integrations/factory-monitor/adapter.py`, gating Azure deployments on both ARM/Bicep security rules and live outbox/reconciliation bounds.
+Run end to end from `cloud-workspace-preflight`: `python3 integrations/factory-monitor/run_example.py --measure-p95 20` (exit `0`, `3 / 3` cases matched, `p95_ms: 0.211 ms`).
