@@ -22,6 +22,35 @@ const INSTRUCTIONS: &str = "Plans robots for one factory. Work in this order. \
 5) For each job that gets a robot: program_briefing, write the plan, try_program, read the findings, mend the plan, and try again. \
 Everything is simulated. Say so. A trained person has to check and release any program before a robot runs it.";
 
+/// What `start_from_photos` takes, as Claude has to write it.
+const PHOTOS: &str = r#"Start over with photos on which the owner tapped floor marks, clear floor and machines. Replaces the current site. Pixels count from the top left of the picture. Floor positions are metres that the owner taped, x to the right and y to the left of x as on a map. Only pass on taps and lengths from the owner. Photos taken from about 2.2 m or higher work best.
+{"site": "name",
+ "photos": [{"id": "p1", "width": 1920, "height": 1080,
+   "floor_marks": [{"pixel": [600, 900], "floor_m": [0, 0]}, at least 4, such as the corners of a taped rectangle],
+   "free_floor": [[x, y] in pixels, the outline of floor that is clear to drive on],
+   "things": [{"id": "press", "label": "Press", "kind": "machine | wet_machine | conveyor | tank | storage | pallet_spot | office",
+     "base": [three corners where it meets the floor, in order round it], "top": [the pixel straight above the corner base[top_over]], "top_over": 0,
+     "stage": 1, "work_height_m": 0.9}],
+   "doors": [{"id": "gate", "a": [x, y], "b": [x, y], "is_exit": false}],
+   "ceiling": {"base": [x, y], "top": [x, y]}}],
+ "hall": {"min": [0, 0], "max": [10, 8]}}
+Can be left out: free_floor, things, doors, ceiling, hall, stage, work_height_m, top_over."#;
+
+/// What `set_jobs` takes. The test reads this very example.
+const JOBS: &str = r#"Say what work is done on the site. Replaces the whole list, so start from `brief` in get_site. Ask the owner for weights, sizes and how often. Example:
+{"site": "name", "shift_h": 8, "shifts_per_day": 1, "people_share_aisles": true, "floor_slope_pct": 0, "access_points": [[5, 4, 3]],
+ "jobs": [
+  {"id": "kits", "label": "Bring kits to the bench", "labour_min_per_shift": 60,
+   "kind": {"kind": "move", "from": "STATION_ID", "to": "STATION_ID", "load": {"mass_kg": 12, "size_m": [0.6, 0.4, 0.3]}, "trips_per_h": 6}},
+  {"id": "stack", "label": "Stack cases", "labour_min_per_shift": 240,
+   "kind": {"kind": "palletise", "pick_station": "STATION_ID", "pallet_station": "STATION_ID", "item": {"mass_kg": 9, "size_m": [0.4, 0.3, 0.25]}, "items_per_min": 5, "pallet_m": [1.2, 1.0], "stack_height_m": 1.5}},
+  {"id": "press", "label": "Load the press", "labour_min_per_shift": 200,
+   "kind": {"kind": "tend", "station": "STATION_ID", "item": {"mass_kg": 2, "size_m": [0.2, 0.2, 0.1]}, "cycles_per_h": 60}},
+  {"id": "look", "label": "Check seals", "labour_min_per_shift": 60, "kind": {"kind": "inspect", "station": "STATION_ID", "checks_per_h": 30}},
+  {"id": "sweep", "label": "Clean the floor", "labour_min_per_shift": 30, "kind": {"kind": "clean_floor", "area_m2": 80, "times_per_day": 1}},
+  {"id": "tools", "label": "Change over", "labour_min_per_shift": 45, "kind": {"kind": "human_only", "reason": "It takes judgement and two hands"}}]}
+`access_points` are the Wi-Fi boxes as x, y, height in metres, or an empty list."#;
+
 /// Answers messages until the input ends.
 pub fn serve(input: impl BufRead, mut output: impl Write, store: &mut Store) -> io::Result<()> {
     for line in input.lines() {
@@ -109,7 +138,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "start_from_photos",
-            "Start over with photos on which the owner tapped floor marks, clear floor and machines. Replaces the current site. The shape is the PhotoScan type in crates/site-scan/src/marks.rs.",
+            PHOTOS,
             json!({ "scan": { "type": "object" } }),
             &["scan"],
         ),
@@ -125,7 +154,7 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "set_jobs",
-            "Say what work is done on the site. The shape is the SiteBrief type in crates/robot-planner/src/types.rs. get_site shows the current one.",
+            JOBS,
             json!({ "brief": { "type": "object" } }),
             &["brief"],
         ),
@@ -143,10 +172,10 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "try_program",
-            "Check a program and simulate a shift with people and the other robots in the way. It is kept only if it passes. The findings say what to mend.",
+            "Check a program and simulate a shift with people and the other robots in the way. It is kept only if it passes, and then replaces the program kept for that job. The findings say what to mend. A long day on a large site can take a minute.",
             json!({
                 "plan": { "type": "object", "description": "The plan as described by program_briefing." },
-                "hours": { "type": "number", "exclusiveMinimum": 0, "maximum": 24, "description": "Simulated hours. One shift when left out." },
+                "hours": { "type": "number", "exclusiveMinimum": 0, "maximum": 24, "description": "Simulated hours. One shift when left out. With more shifts a day, the findings say when a longer run is needed for the batteries." },
             }),
             &["plan"],
         ),
@@ -282,6 +311,7 @@ fn proposal(p: &Value) -> Value {
     json!({
         "assignments": assignments,
         "chargers": p["chargers"],
+        "no_charger": p["no_charger"],
         "automated_share": p["automated_share"],
         "stays_human": p["stays_human"],
         "connected_load_w": p["connected_load_w"],
@@ -292,6 +322,11 @@ fn proposal(p: &Value) -> Value {
 
 fn outcome(o: &Value) -> String {
     let round = &o["rounds"][0];
+    let mut report = round["report"].clone();
+    if let Some(r) = report.as_object_mut() {
+        // Said once is enough.
+        r.remove("findings");
+    }
     let verdict = if o["accepted"] == json!(true) {
         "PASSED in simulation and kept."
     } else {
@@ -301,7 +336,44 @@ fn outcome(o: &Value) -> String {
         "verdict": verdict,
         "note": o["note"],
         "findings": round["findings"],
-        "report": round["report"],
+        "report": report,
     })
     .to_string()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use robot_planner::types::{JobKind, SiteBrief};
+    use site_scan::marks::PhotoScan;
+
+    #[test]
+    fn the_examples_that_claude_goes_by_are_right() {
+        let json = &JOBS[JOBS.find('{').unwrap()..=JOBS.rfind('}').unwrap()];
+        let brief: SiteBrief = serde_json::from_str(json).unwrap();
+        assert_eq!(brief.jobs.len(), 6);
+        assert!(matches!(brief.jobs[5].kind, JobKind::HumanOnly { .. }));
+
+        // Words stand where the owner's taps go.
+        let json = &PHOTOS[PHOTOS.find('{').unwrap()..=PHOTOS.rfind('}').unwrap()];
+        let json = json
+            .replace(", at least 4, such as the corners of a taped rectangle", "")
+            .replace(
+                "[x, y] in pixels, the outline of floor that is clear to drive on",
+                "[1, 2]",
+            )
+            .replace(
+                "three corners where it meets the floor, in order round it",
+                "[1, 2]",
+            )
+            .replace("the pixel straight above the corner base[top_over]", "1, 2")
+            .replace("[x, y]", "[1, 2]")
+            .replace(
+                "machine | wet_machine | conveyor | tank | storage | pallet_spot | office",
+                "machine",
+            );
+        let scan: PhotoScan = serde_json::from_str(&json).unwrap();
+        assert!(scan.photos[0].ceiling.is_some() && scan.hall.is_some());
+    }
 }

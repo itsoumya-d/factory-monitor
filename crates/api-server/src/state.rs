@@ -53,7 +53,7 @@ impl RequestMetrics {
 
 /// `metrics: op_total` buckets by path prefix, free of dynamic ids.
 pub fn route_tag(path: &str) -> &'static str {
-    const PREFIXES: [&str; 9] = [
+    const PREFIXES: [&str; 10] = [
         "/api/v1/lifecycle",
         "/api/v1/calibration",
         "/api/v1/zones",
@@ -61,6 +61,7 @@ pub fn route_tag(path: &str) -> &'static str {
         "/api/v1/rl",
         "/api/v1/snapshots",
         "/api/v1/labeling",
+        "/api/v1/twin",
         "/ws/live",
         "/healthz",
     ];
@@ -79,12 +80,15 @@ pub struct AppState {
     pub lifecycle: Mutex<LifecycleView>,
     pub rl: Mutex<RlView>,
     pub metrics: RequestMetrics,
+    /// Held for as long as one request to the factory twin computes.
+    pub twin: Arc<tokio::sync::Mutex<factory_twin::Store>>,
     pub started_at: DateTime<Utc>,
 }
 
 impl AppState {
     pub fn new(cfg: Config, repos: Arc<dyn Repos>) -> Self {
         let hub = LiveHub::new(cfg.ws_capacity);
+        let twin = factory_twin::Store::new(cfg.twin_file.clone());
         Self {
             cfg,
             repos,
@@ -96,6 +100,7 @@ impl AppState {
             }),
             rl: Mutex::new(RlView::default()),
             metrics: RequestMetrics::default(),
+            twin: Arc::new(tokio::sync::Mutex::new(twin)),
             started_at: Utc::now(),
         }
     }
@@ -121,6 +126,7 @@ mod tests {
     fn route_tags_map_to_known_prefixes() {
         assert_eq!(route_tag("/api/v1/zones/line_1/counts"), "/api/v1/zones");
         assert_eq!(route_tag("/api/v1/rl/state"), "/api/v1/rl");
+        assert_eq!(route_tag("/api/v1/twin/state"), "/api/v1/twin");
         assert_eq!(route_tag("/healthz"), "/healthz");
         assert_eq!(route_tag("/ws/live"), "/ws/live");
         assert_eq!(route_tag("/bogus"), "other");

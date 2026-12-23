@@ -82,6 +82,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "common-types",
+ "factory-twin",
  "rl-controller",
  "serde",
  "serde_json",

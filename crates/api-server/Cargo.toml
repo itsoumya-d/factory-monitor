@@ -19,6 +19,7 @@ itest = []
 
 [dependencies]
 common-types = { path = "../common-types", version = "0.1.0" }
+factory-twin = { path = "../factory-twin", version = "0.1.0" }
 rl-controller = { path = "../rl-controller", version = "0.1.0" }
 vlm-orchestrator = { path = "../vlm-orchestrator", version = "0.1.0" }
 anyhow.workspace = true

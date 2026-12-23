@@ -18,6 +18,7 @@ use common_types::action::RlAction;
 use common_types::feedback::{FailureTag, HumanAuditFeedback};
 use common_types::ids::{OperatorId, ZoneId};
 use common_types::lifecycle::LifecycleState;
+use factory_twin::StoreError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
@@ -70,7 +71,12 @@ pub fn build_router(state: Shared) -> Router {
     let origin = HeaderValue::from_str(&state.cfg.allowed_origin)
         .unwrap_or_else(|_| HeaderValue::from_static("http://localhost:3000"));
     let cors = CorsLayer::new().allow_origin(origin);
-    let timeout = Duration::from_millis(state.cfg.request_timeout_ms);
+    let within = |ms: u64| {
+        TimeoutLayer::with_status_code(StatusCode::GATEWAY_TIMEOUT, Duration::from_millis(ms))
+    };
+    let twin = Router::new()
+        .route("/api/v1/twin/{method}", post(call_twin))
+        .layer(within(state.cfg.twin_timeout_ms));
     let body_cap = state.cfg.body_cap_bytes;
 
     Router::new()
@@ -107,16 +113,14 @@ pub fn build_router(state: Shared) -> Router {
         .route("/api/v1/labeling/{frame_id}/reject", post(reject_label))
         .route("/api/v1/snapshots/window", get(get_suspect_window))
         .route("/ws/live", get(ws_live))
+        .layer(within(state.cfg.request_timeout_ms))
+        .merge(twin)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_key,
         ))
         .with_state(state)
         .layer(with_counts)
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::GATEWAY_TIMEOUT,
-            timeout,
-        ))
         .layer(cors)
         .layer(axum::extract::DefaultBodyLimit::max(body_cap))
 }
@@ -186,6 +190,44 @@ async fn metrics_route(State(state): State<Shared>) -> String {
     let uptime = (Utc::now() - state.started_at).num_seconds().max(0);
     out.push_str(&format!("shado_uptime_seconds {uptime}\n"));
     out
+}
+
+// ------------------- factory twin -------------------
+
+/// One request to the engine that the web page also runs in the browser and that
+/// `shado-twin mcp` offers to Claude, so all three answer alike: `{"ok": ...}` or
+/// `{"error": "a sentence for the owner"}`.
+async fn call_twin(
+    State(state): State<Shared>,
+    Path(method): Path<String>,
+    Json(params): Json<Value>,
+) -> Response {
+    // Wait here and not in the worker, so that waiting requests time out without
+    // each blocking a thread.
+    let mut store = state.twin.clone().lock_owned().await;
+    let done = tokio::task::spawn_blocking(move || store.call(&method, params)).await;
+    let (status, body) = match done {
+        Ok(Ok(answer)) => (StatusCode::OK, json!({ "ok": answer })),
+        Ok(Err(e @ StoreError::Twin(_))) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "error": e.to_string() }),
+        ),
+        Ok(Err(e @ StoreError::File(_))) => {
+            tracing::error!(error = %e, "factory twin file");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": e.to_string() }),
+            )
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "factory twin request failed");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "Something went wrong in the engine. Please try again." }),
+            )
+        }
+    };
+    (status, Json(body)).into_response()
 }
 
 // ------------------- lifecycle + calibration -------------------

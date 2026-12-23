@@ -5,6 +5,8 @@ import type { NextConfig } from "next";
 const backend = process.env.SHADO_API_URL ?? "http://localhost:8080";
 
 const nextConfig: NextConfig = {
+  // Planning and simulating a large plant can take the server longer than Next's 30 s.
+  experimental: { proxyTimeout: 120_000 },
   async rewrites() {
     return [
       { source: "/api/v1/:path*", destination: `${backend}/api/v1/:path*` },
