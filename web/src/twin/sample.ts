@@ -1,5 +1,5 @@
 import { addThing, closeClear, type Draft, idOf } from "./marks";
-import type { LayoutView, P2, P3, Station } from "./types";
+import type { LayoutView, Measurement, P2, P3, Station } from "./types";
 
 /**
  * The made-up photo of the workshop. Its camera is known, so the right marks and the
@@ -12,8 +12,8 @@ export interface Sample {
   sides: [string, string];
   /** Sets the marks of the stage on screen, as an example. */
   mark(d: Draft): Draft;
-  /** True sizes by measurement id. */
-  tape: Record<string, number>;
+  /** What a pretend tape reads for a size of this photo. */
+  tape(m: Measurement): number | undefined;
 }
 
 export const SAMPLE_VIEW = { width: 1280, height: 960, eye: [10.9, 3.4, 2.3] as P3, target: [5.8, 3.4, 0.2] as P3, across: 70 };
@@ -58,17 +58,21 @@ export function sampleOf(url: string, l: LayoutView): Sample {
   const { min, max } = SAMPLE_RECT;
   // Anticlockwise from above, starting at the near side.
   const rect: P2[] = [[max[0], min[1]], max, [min[0], max[1]], min];
-  const tape: Record<string, number> = {};
-  // The engine names things after what the owner calls them.
-  for (const s of things) {
-    const id = `station:${idOf(s.label)}`;
-    tape[`${id}:length`] = 2 * Math.max(...s.footprint.half);
-    tape[`${id}:width`] = 2 * Math.min(...s.footprint.half);
-    tape[`${id}:height`] = s.height_m;
-  }
   const [a, b] = things.map(box);
-  const [m, n] = things.map((s) => idOf(s.label));
-  for (const id of [`${m}~${n}`, `${n}~${m}`]) tape[`gap:${id}:width`] = b.min[1] - a.max[1];
+  const tape = (m: Measurement) => {
+    if (m.kind === "gap_width") return b.min[1] - a.max[1];
+    // The engine names things after what the owner calls them.
+    const thing = things.find((t) => idOf(t.label) === m.subject);
+    if (!thing) return undefined;
+    if (m.kind === "station_height") return thing.height_m;
+    if (m.kind !== "station_length" && m.kind !== "station_width") return undefined;
+    // Which side the engine calls the length is up to it, so go by where it runs. The
+    // rectangle's first side, x on the photo's floor, runs along y of the hall.
+    const [from, to] = m.line;
+    const axis = Math.abs(to[0] - from[0]) > Math.abs(to[1] - from[1]) ? 1 : 0;
+    const { min, max } = box(thing);
+    return max[axis] - min[axis];
+  };
   return {
     url,
     width: SAMPLE_VIEW.width,

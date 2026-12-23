@@ -212,12 +212,16 @@ export class App {
   }
 
   /** Sends the marked photo. Returns what the engine said against it, if anything. */
-  async startPhotos(scan: object, tape: Record<string, number> = {}): Promise<string | null> {
+  async startPhotos(scan: object, pretend?: (m: Measurement) => number | undefined): Promise<string | null> {
     if (this.get().busy) return null;
     this.set({ busy: { what: "photo", since: performance.now(), about: 1 }, error: null });
     try {
       const r = await this.engine.call<StartResult>("start_photos", { scan });
-      this.set({ ...EMPTY, site: r.state, step: "sizes", tape });
+      const read = r.state.measurements.flatMap((m) => {
+        const v = pretend?.(m);
+        return v === undefined ? [] : [[m.id, v]];
+      });
+      this.set({ ...EMPTY, site: r.state, step: "sizes", tape: Object.fromEntries(read) });
       this.nextQuestion();
       this.save();
       return null;

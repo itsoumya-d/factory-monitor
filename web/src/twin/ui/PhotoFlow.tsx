@@ -70,7 +70,7 @@ export function PhotoFlow({ app, store, sample }: { app: App; store: MarkStore; 
       setTrouble(r.missing);
       return;
     }
-    const why = await app.startPhotos(r.scan, help?.tape ?? {});
+    const why = await app.startPhotos(r.scan, help?.tape);
     if (why) {
       store.setState((s) => ({ ...s, draft: { ...s.draft, ...placeOf(why, s.draft) } }));
       setTrouble(why);

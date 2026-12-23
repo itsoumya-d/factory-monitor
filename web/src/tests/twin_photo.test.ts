@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DEMOS, layoutOf } from "@/twin/demos";
 import { addPhoto, addThing, closeClear, type Draft, dropThing, emptyDraft, floorCorners, grab, move, nextHint, placeOf, tap, toScan } from "@/twin/marks";
 import { project, SAMPLE_RECT, SAMPLE_VIEW, sampleOf } from "@/twin/sample";
-import type { P2 } from "@/twin/types";
+import type { Measurement, P2 } from "@/twin/types";
 
 const photo = { url: "x", width: 1280, height: 960 };
 const start = addPhoto(emptyDraft, photo);
@@ -111,6 +111,14 @@ describe("the made-up photo", () => {
       expect(t.top[1]).toBeLessThan(t.base[1][1]);
     }
     expect(SAMPLE_RECT.max[0] - SAMPLE_RECT.min[0]).toBe(2);
-    expect(sample.tape["station:leak_test_rig:height"]).toBe(1.7);
+  });
+
+  it("tapes the side that a size runs along, whatever it is called", () => {
+    const m = (kind: string, to: P2) => ({ kind, subject: "packing_table", line: [[0, 0, 0], [...to, 0]] }) as unknown as Measurement;
+    const across = sample.tape(m("station_length", [1, 0]));
+    const deep = sample.tape(m("station_length", [0, 1]));
+    expect([across, deep].sort()).toEqual([expect.closeTo(0.9, 2), expect.closeTo(1.8, 2)]);
+    expect(sample.tape(m("station_width", [1, 0]))).toBe(across);
+    expect(sample.tape({ ...m("station_height", [0, 0]), subject: "leak_test_rig" })).toBe(1.7);
   });
 });
