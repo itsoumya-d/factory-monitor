@@ -1,17 +1,20 @@
 # Shado — Self-Correcting Multimodal Monitoring Engine
 
-A Rust workspace for a platform that would monitor shops, factories and other venues using synchronized **CCTV video** and **Wi-Fi Channel State Information (CSI)** radio signals, count real-world events through **multimodal sensor fusion**, and self-correct via a **human-in-the-loop Reinforcement Learning (RL) + active learning** feedback loop. The tracking, fusion, RL guardrails, API and dashboard are built and tested; the vision model itself is not (see *What is real today* below).
+A Rust workspace for a platform that would monitor shops, factories and other venues using synchronized **CCTV video** and **Wi-Fi Channel State Information (CSI)** radio signals, count real-world events through **multimodal sensor fusion**, and self-correct via a **human-in-the-loop Reinforcement Learning (RL) + active learning** feedback loop. The tracking, fusion, RL guardrails, API and dashboard are built and tested; a YOLOX person detector watches the floor (see *What is real today* below).
 
 On top of that product, Shado ships the **Universal Multimodal Spatial Intelligence Platform** (docs/17): an industry-agnostic, privacy-first five-layer sensing/fusion/compliance stack where the factory is vertical #1 (QSR drive-through, retail-warehouse, and healthcare variants already have first-class contract templates). The design goal: a venue with cameras and a Wi-Fi network is onboarded by configuration, not code.
 
 [![CI](https://github.com/itsoumya-d/factory-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/itsoumya-d/factory-monitor/actions/workflows/ci.yml)
 
-**Status:** Phase 1–6 library crates (ingestion → inference → RL → VLM → API → DB) plus Platform deliverables D1–D5 are on `main`. `cargo test --workspace` runs **443 tests** (hermetic, no hardware), plus **52 web vitest** tests and 8 Playwright E2E tests (drag-to-fix label reviewer, suspect-window scrubber, RL pause desk). CI covers lint, unit, integration w/ TimescaleDB, simulation, security, wasm and web.
+**Status:** Phase 1–6 library crates (ingestion → inference → RL → VLM → API → DB) plus Platform deliverables D1–D5 are on `main`. `cargo test --workspace` runs **707 tests** (hermetic, no hardware), plus **106 web vitest** tests and 11 Playwright E2E tests (label reviewer, suspect-window scrubber, RL pause desk, factory twin). CI covers lint, unit, integration w/ TimescaleDB, simulation, security, wasm, vision and web.
 
 ### What is real today
 
-- **Vision detection is a mock.** `VisionDetector` is a trait; its only implementation is `ScriptedVisionDetector` (`crates/inference-engine/src/mock.rs`), which replays a fixed script of detections. No ONNX / RF-DETR / YOLO model is loaded anywhere, and `ort` is an optional, unused feature of `edge-core-rs`.
-- **No RTSP camera source yet.** `ingestion-cctv` has file and synthetic frame sources; the RTSP source is planned for the hardware phase.
+- **Factory twin: scan, robots, simulation** (page `/twin`, [docs/18](docs/18-factory-twin.md)). It maps a factory floor in 3D from photos you mark, asks you to check the sizes with a tape, works out which robots fit each job (gaps, force, power, chargers), designs a made-to-measure robot where none fits, and writes and simulates the robot programs, on its own or with Claude. **Everything about robots is calculated and simulated.** It has not measured a real factory or moved a real robot yet. A trained person has to check and release any program.
+- **Floor watch: people, time per area, alerts, daily report.** `floor-watch` reads a network camera or a recording through `ffmpeg`, finds people with YOLOX-S (Apache-2.0, runs on a normal CPU), and writes a daily report: people-minutes per area and hour, the busiest hour, alerts with times, and the hours nobody watched. It can flag a person in a no-go area, a person outside working hours, and a shelf that looks different after someone was near it. It can't know why, so it never says "theft". It asks a person to look.
+  - **How good is it?** On one sample video of a yard it found 90 of 103 people counted by eye, with no false ones. The 13 it missed were mostly hidden or cut off by the edge. People should be at least 40 pixels tall in a 768x576 picture; at 27 pixels it found about half. It has not been tried in a real factory or with a real camera yet.
+  - **Privacy.** No faces, no names, no stored pictures, no per-person totals. If only one person works in an area, its numbers are still about that person, so tell your staff about the camera.
+- **Package counting still uses a scripted detector.** The counting pipeline (`ScriptedVisionDetector`, `crates/inference-engine/src/mock.rs`) replays fixed detections. YOLOX is wired to people, not to packages.
 - **The server does not run the counting pipeline.** `shado-engine` (`cargo run -p api-server`) serves REST + WebSocket over an in-memory or Postgres repo, but nothing in the binary feeds count events into the live hub, so the dashboard's zone cards stay at 0 unless a test or fixture publishes events.
 - **Nightly fine-tuning is a contract, not a trainer.** `vlm-orchestrator/src/nightly.rs` samples the dataset and defines the report; the trainer itself is not in this repo.
 - **The VLM client** (`vlm-orchestrator/src/provider.rs`) needs a provider API key and is exercised in tests with stubs only.
@@ -37,7 +40,7 @@ On top of that product, Shado ships the **Universal Multimodal Spatial Intellige
 | Phase | Name | Summary |
 |-------|------|---------|
 | 1 | **Morning Boot & Calibration** | Detects lights-on (frame luminance trigger) + Wi-Fi CSI stabilization → captures reference snapshots → VLM layout diffing vs. yesterday's golden baseline → fires webhook calls to ERP/MES/alerting → recalibrates virtual counting lines (ROIs). |
-| 2 | **Intraday Multimodal Counting** | Detector seam (`VisionDetector`; target RF-DETR / YOLO26 via ONNX, **not implemented: mock detector only**) → ByteTrack persistent IDs → virtual line-crossing counts. Wi-Fi CSI cross-verifies during occlusion, glare, steam, dust. Fused `PackageCountEvent` with confidence + uncertainty flags. |
+| 2 | **Intraday Multimodal Counting** | Detector seam (`VisionDetector`; YOLOX for people, **packages: scripted detector only**) → ByteTrack persistent IDs → virtual line-crossing counts. Wi-Fi CSI cross-verifies during occlusion, glare, steam, dust. Fused `PackageCountEvent` with confidence + uncertainty flags. |
 | 3 | **EOD Human Feedback & RL Loop** | Visual business report (hourly throughput, bottleneck heatmaps, low-confidence windows). Operator corrections drive RL rewards → thresholds/fusion weights adjust within guardrail bounds → suspect frames go to the VLM for auto-labeling → nightly LoRA/ONNX fine-tune → hot-swap at next boot (planned: only dataset sampling and the report contract exist; no trainer in this repo). |
 | 4 | **Antifake audit battery** | Every sensor node runs the 7-control self-audit battery (output-prior bias, constant-input, subcarrier-shuffle, nearest-neighbor leak, temporal-only shortcut, 30 s empty-room baseline, door-swing negative control) through the `DiagnosableNode` trait; collapsed detectors are reported, never trusted. |
 
@@ -46,13 +49,13 @@ On top of that product, Shado ships the **Universal Multimodal Spatial Intellige
 ```mermaid
 flowchart TB
     subgraph SITES["1 · Sensor layer — any venue: CCTV + Wi-Fi"]
-        CAM["CCTV cameras<br/>(RTSP source not built yet)"]
+        CAM["CCTV cameras<br/>(RTSP through ffmpeg)"]
         ESP["ESP32-S3/C5/C6<br/>CSI nodes (no_std)"]
     end
 
     subgraph EDGE["2 · Edge box (Jetson / mini-PC) — counting is 100% local"]
         SYN["EdgeStamp sync<br/>100 ms window"]
-        TRK["detector seam (mock only)<br/>+ ByteTrack"]
+        TRK["detector seam<br/>(YOLOX: people)<br/>+ ByteTrack"]
         FUS["multimodal fusion<br/>+ occlusion carry"]
         RL["contextual bandit<br/>(rl-controller)"]
     end
@@ -136,11 +139,17 @@ factory-monitor/
 │   │          api-server/DB schema/dashboard/deploy-ops/testing/build workflow
 │   ├── 16-universal-platform.md     # charter of record for the universal platform
 │   └── 17-universal-spatial-platform.md  # layer charter + deliverable order (D1–D5)
-├── crates/                          # Rust workspace (13 crates, edition 2024)
+├── crates/                          # Rust workspace (19 crates, edition 2024)
 │   ├── common-types/                # shared contracts: ids, events, feedback, bounds, traits
-│   ├── ingestion-cctv/              # file + synthetic frame sources (no RTSP yet), luminance trigger, ring buffer
+│   ├── ingestion-cctv/              # network cameras and recordings (ffmpeg), file + synthetic sources, luminance trigger, ring buffer
 │   ├── ingestion-wifi/              # CSI parser, phase unwrap, FFT features
-│   ├── inference-engine/            # scripted mock detector (no model), ByteTrack, fusion
+│   ├── inference-engine/            # YOLOX person detector (feature `onnx`), scripted detector, ByteTrack, fusion
+│   ├── floor-watch/                 # people-minutes per area, alerts, daily report
+│   ├── site-scan/                   # factory map from marked photos or depth, sizes checked by tape
+│   ├── robot-planner/               # which robot fits which job: gaps, force, power, chargers, own designs
+│   ├── robot-programs/              # robot programs: checks, shift simulation, VDA 5050 / Nav2 / URScript
+│   ├── factory-twin/                # the three above behind one interface; `shado-twin mcp` for Claude
+│   ├── twin-wasm/                   # the same engine in the browser
 │   ├── rl-controller/               # contextual bandit policy, reward calc, guardrails
 │   ├── vlm-orchestrator/            # VLM client: scene diff, root-cause, auto-label
 │   ├── api-server/                  # axum REST + WebSocket, webhooks, TimescaleDB persistence
@@ -171,7 +180,7 @@ Same sensing stack, any vertical. `monitoring-contract` holds the typed rule sch
 ## 6. Quickstart
 
 ```bash
-cargo test --workspace          # 443 tests, fully hermetic (no hardware, no docker)
+cargo test --workspace          # 707 tests, fully hermetic (no hardware, no docker)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo deny check                # licenses + advisories + bans + sources
@@ -180,6 +189,25 @@ cargo run -p api-server         # axum on 127.0.0.1:8080; falls back to an
                                 # in-memory repo when DATABASE_URL is unset
 rustup target add wasm32-unknown-unknown
 cargo check --target wasm32-unknown-unknown -p spatial-studio-ui   # shell compile gate
+```
+
+Factory twin, on the dashboard's `/twin` page and with Claude on the same site:
+
+```bash
+SHADO_TWIN_FILE=site.json cargo run --release -p api-server
+cd web && npm ci && npm run dev                      # http://localhost:3000/twin
+cargo build --release -p factory-twin
+claude mcp add shado-twin -- "$PWD/target/release/shado-twin" mcp --site "$PWD/site.json"
+```
+
+Floor watch, on the sample video (`ffmpeg` has to be installed):
+
+```bash
+scripts/fetch_models.sh --with-test-video
+pip install onnxruntime==1.32.0
+export ORT_DYLIB_PATH=$(python3 -c 'import glob, os, onnxruntime as o; print(glob.glob(os.path.join(os.path.dirname(o.__file__), "capi", "libonnxruntime.*"))[0])')
+cargo run --release -p floor-watch --features run -- run --source models/vtest.avi \
+  --model models/yolox_s.onnx --areas crates/floor-watch/examples/yard.json --report report.json
 ```
 
 Config (`crates/api-server/src/config.rs`), priority CLI > env > defaults:
@@ -192,6 +220,7 @@ Config (`crates/api-server/src/config.rs`), priority CLI > env > defaults:
 | `WEBHOOK_SECRET` | ≥16 bytes; outbound HMAC-SHA256 signing (`docs/13 §7`) |
 | `SHADO_DAILY_USD_CAP` | RL/VLM daily spend cap, default `15.0` |
 | `SHADO_ALLOW_ORIGIN` | CORS origin, default `http://localhost:3000` |
+| `SHADO_TWIN_FILE` | file that keeps the factory twin, shared with `shado-twin mcp --site`; unset → in memory |
 
 ## 7. Security Posture
 
@@ -213,7 +242,8 @@ Config (`crates/api-server/src/config.rs`), priority CLI > env > defaults:
 | integration | `--features itest` against a real Postgres/TimescaleDB service |
 | simulation | oneshot HTTP round-trips through the real router |
 | security | full `cargo deny` suite + gitleaks |
-| wasm | `cargo check --target wasm32-unknown-unknown` for the spatial-studio shell |
+| wasm | `cargo check --target wasm32-unknown-unknown` for the spatial-studio shell and the factory twin |
+| vision | YOLOX on a real sample video, end to end, against a count made by eye |
 
 Plus, in `--features itest` land, the acceptance suites: **`rl_ml_pipeline`** (RL→fusion→tracker sweep) and **`environments`** (4 verticals × contract × scorecard × KPI bridge).
 
@@ -259,3 +289,4 @@ Plus, in `--features itest` land, the acceptance suites: **`rl_ml_pipeline`** (R
 | Follow build/merge workflow | `docs/15-build-workflow.md` |
 | Read the universal-platform charter | `docs/16-universal-platform.md` |
 | Read the 5-layer platform spec | `docs/17-universal-spatial-platform.md` |
+| Scan a factory and plan robots | `docs/18-factory-twin.md` |

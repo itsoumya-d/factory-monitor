@@ -66,7 +66,7 @@ export function ScanStep({ app, s }: { app: App; s: AppState }) {
         <Icon name="photo" />
         My own photo
       </button>
-      <p className="tw-soft">The three factories are made up. The scan, the checks and the robots are worked out for real, here on your device.</p>
+      <p className="tw-soft">The three factories are made up. The scan, the checks and the robots are worked out for real.</p>
     </>
   );
 }
