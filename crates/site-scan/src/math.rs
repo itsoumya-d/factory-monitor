@@ -115,6 +115,93 @@ pub fn solve<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Option<[f
     x.iter().all(|v| v.is_finite()).then_some(x)
 }
 
+/// The misses at one place, and one row of slopes per miss: how it changes with each
+/// of the `N` ways of moving there.
+pub(crate) type Slopes<const N: usize> = (Vec<f64>, Vec<[f64; N]>);
+
+/// Slopes by small trial steps. `None` when a miss can't be worked out there.
+pub(crate) fn slopes<T, const N: usize>(
+    at: &T,
+    step: &impl Fn(&T, &[f64; N]) -> T,
+    misses: &impl Fn(&T) -> Option<Vec<f64>>,
+) -> Option<Slopes<N>> {
+    const TRIAL: f64 = 1e-6;
+    let now = misses(at)?;
+    let mut rows = vec![[0.0; N]; now.len()];
+    for i in 0..N {
+        let mut d = [0.0; N];
+        d[i] = TRIAL;
+        for ((row, moved), miss) in rows.iter_mut().zip(misses(&step(at, &d))?).zip(&now) {
+            row[i] = (moved - miss) / TRIAL;
+        }
+    }
+    Some((now, rows))
+}
+
+/// Normal matrix of a least-squares problem, and the pull of a set of misses.
+pub(crate) fn normal_equations<const N: usize>(
+    rows: &[[f64; N]],
+    misses: &[f64],
+) -> ([[f64; N]; N], [f64; N]) {
+    let (mut a, mut b) = ([[0.0; N]; N], [0.0; N]);
+    for (g, miss) in rows.iter().zip(misses) {
+        for i in 0..N {
+            b[i] -= g[i] * miss;
+            for j in 0..N {
+                a[i][j] += g[i] * g[j];
+            }
+        }
+    }
+    (a, b)
+}
+
+/// Moves `start` until the sum of squared misses is as small as it gets
+/// (Levenberg-Marquardt). `step` applies a small move.
+pub(crate) fn least_squares<T, const N: usize>(
+    start: T,
+    step: impl Fn(&T, &[f64; N]) -> T,
+    misses: impl Fn(&T) -> Option<Vec<f64>>,
+) -> T {
+    let cost = |at: &T| misses(at).map_or(f64::INFINITY, |m| m.iter().map(|e| e * e).sum::<f64>());
+    let mut best = start;
+    let mut least = cost(&best);
+    let mut damping = 1e-3;
+    'moving: for _ in 0..50 {
+        let Some((now, rows)) = slopes(&best, &step, &misses) else {
+            break;
+        };
+        let (a, b) = normal_equations(&rows, &now);
+        loop {
+            let mut damped = a;
+            for (i, row) in damped.iter_mut().enumerate() {
+                row[i] *= 1.0 + damping;
+            }
+            let Some(d) = solve(damped, b) else {
+                break 'moving;
+            };
+            let next = step(&best, &d);
+            let reached = cost(&next);
+            let gain = least - reached;
+            if gain > 0.0 {
+                best = next;
+                least = reached;
+                damping *= 0.2;
+            }
+            if d.iter().all(|x| x.abs() < 1e-10) || (gain >= 0.0 && gain <= 1e-12 * least) {
+                break 'moving;
+            }
+            if gain > 0.0 {
+                break;
+            }
+            damping *= 10.0;
+            if damping > 1e9 {
+                break 'moving;
+            }
+        }
+    }
+    best
+}
+
 /// Eigenvalues (ascending) and matching unit eigenvectors of a symmetric matrix,
 /// by cyclic Jacobi rotations.
 pub fn symmetric_eigen<const N: usize>(mut a: [[f64; N]; N]) -> ([f64; N], [[f64; N]; N]) {

@@ -1,9 +1,9 @@
 //! Turns a layout into a list of sizes, and puts corrected sizes back.
 
-use crate::types::{Cell, Layout, MeasureKind, MeasureStatus, Measurement, Obb};
+use crate::types::{Cell, Layout, MeasureKind, MeasureStatus, Measurement, Obb, Rect};
 
 /// Error of a single edge or height in the map: about one grid cell.
-pub(crate) fn local_sigma_m(layout: &Layout) -> f64 {
+fn local_sigma_m(layout: &Layout) -> f64 {
     layout.grid.cell_m
 }
 
@@ -44,18 +44,21 @@ pub fn measure(layout: &Layout, scale_sigma: f64) -> Vec<Measurement> {
         });
     };
     let (lo, hi) = (layout.bounds.min, layout.bounds.max);
-    let size = layout.bounds.size();
-    let along_x = size[0] >= size[1];
-    // Only a hall side that ends in walls on both ends can be checked with a tape.
-    if layout.wall_seen("wall:west") && layout.wall_seen("wall:east") {
-        let line = [[lo[0], lo[1], 0.0], [hi[0], lo[1], 0.0]];
-        let (id, kind, label) = hall_side(along_x);
-        push(id, kind, "room", label, size[0], line);
-    }
-    if layout.wall_seen("wall:south") && layout.wall_seen("wall:north") {
-        let line = [[lo[0], lo[1], 0.0], [lo[0], hi[1], 0.0]];
-        let (id, kind, label) = hall_side(!along_x);
-        push(id, kind, "room", label, size[1], line);
+    for (side, ends) in hall_sides(&layout.bounds)
+        .into_iter()
+        .zip([["wall:west", "wall:east"], ["wall:south", "wall:north"]])
+    {
+        // Only a hall side that ends in walls on both ends can be checked with a tape.
+        if ends.iter().all(|w| layout.wall_seen(w)) {
+            push(
+                side.id,
+                side.kind,
+                "room",
+                side.label,
+                side.value_m,
+                side.line,
+            );
+        }
     }
     if let Some(h) = layout.ceiling_m {
         let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
@@ -124,20 +127,37 @@ pub fn measure(layout: &Layout, scale_sigma: f64) -> Vec<Measurement> {
     out
 }
 
-fn hall_side(longer: bool) -> (String, MeasureKind, String) {
-    if longer {
-        (
-            "room:length".into(),
-            MeasureKind::RoomLength,
-            "Length of the hall".into(),
-        )
-    } else {
-        (
-            "room:width".into(),
-            MeasureKind::RoomWidth,
-            "Width of the hall".into(),
-        )
-    }
+/// One side of the hall as a size.
+pub(crate) struct HallSide {
+    pub id: String,
+    pub kind: MeasureKind,
+    pub label: String,
+    pub value_m: f64,
+    pub line: [[f64; 3]; 2],
+}
+
+/// The hall's sides along `x` and along `y`. The longer one is called the length.
+pub(crate) fn hall_sides(bounds: &Rect) -> [HallSide; 2] {
+    let (lo, hi, size) = (bounds.min, bounds.max, bounds.size());
+    let x_is_longer = size[0] >= size[1];
+    let side = |longer: bool, value_m: f64, end: [f64; 2]| {
+        let (id, kind, label) = if longer {
+            ("room:length", MeasureKind::RoomLength, "Length of the hall")
+        } else {
+            ("room:width", MeasureKind::RoomWidth, "Width of the hall")
+        };
+        HallSide {
+            id: id.into(),
+            kind,
+            label: label.into(),
+            value_m,
+            line: [[lo[0], lo[1], 0.0], [end[0], end[1], 0.0]],
+        }
+    };
+    [
+        side(x_is_longer, size[0], [hi[0], lo[1]]),
+        side(!x_is_longer, size[1], [lo[0], hi[1]]),
+    ]
 }
 
 fn stretch(p: &mut [f64; 2], s: f64) {

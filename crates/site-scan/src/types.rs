@@ -145,6 +145,8 @@ pub enum MeasureKind {
     StationHeight,
     GapWidth,
     DoorWidth,
+    /// A length taped on the floor before a photo was marked. The scale comes from it.
+    Reference,
 }
 
 #[derive(Debug, Clone, PartialEq)]

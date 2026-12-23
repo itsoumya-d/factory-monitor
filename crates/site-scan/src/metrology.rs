@@ -5,7 +5,7 @@
 //! place is a height. This is the path for ordinary CCTV.
 
 use crate::camera::{Intrinsics, Pose};
-use crate::math::{self, M3, V3, solve, symmetric_eigen};
+use crate::math::{self, M3, V3, symmetric_eigen};
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -88,6 +88,15 @@ impl FloorCalibration {
         })
     }
 
+    /// A camera whose place was worked out elsewhere.
+    pub(crate) fn from_parts(intrinsics: Intrinsics, pose: Pose, rms_px: f64) -> Self {
+        Self {
+            intrinsics,
+            pose,
+            rms_px,
+        }
+    }
+
     pub fn pose(&self) -> &Pose {
         &self.pose
     }
@@ -150,7 +159,7 @@ fn normalise(pts: &[[f64; 2]]) -> Option<(Vec<[f64; 2]>, f64, [f64; 2])> {
 
 /// Homography taking `from` to `to` (normalised direct linear transform). `None`
 /// when the points do not determine it.
-fn homography(from: &[[f64; 2]], to: &[[f64; 2]]) -> Option<M3> {
+pub(crate) fn homography(from: &[[f64; 2]], to: &[[f64; 2]]) -> Option<M3> {
     let (a, sa, ma) = normalise(from)?;
     let (b, sb, mb) = normalise(to)?;
     let mut ata = [[0.0; 9]; 9];
@@ -189,7 +198,7 @@ fn homography(from: &[[f64; 2]], to: &[[f64; 2]]) -> Option<M3> {
 
 /// Splits the homography into the camera's turn and place. Of the two signs, the one
 /// with the camera above the floor is kept, and the marks must then be in front.
-fn pose_from_homography(h: &M3, floor: &[[f64; 2]]) -> Result<Pose, CalibrationError> {
+pub(crate) fn pose_from_homography(h: &M3, floor: &[[f64; 2]]) -> Result<Pose, CalibrationError> {
     let columns = math::transpose(h);
     let size = 0.5 * (math::norm(columns[0]) + math::norm(columns[1]));
     if size <= 0.0 || !size.is_finite() {
@@ -237,7 +246,7 @@ fn rms(pose: &Pose, marks: &[([f64; 2], [f64; 2])], k: &Intrinsics) -> f64 {
 }
 
 /// The pose after a small turn (rotation vector) and a small step.
-fn nudged(pose: &Pose, d: [f64; 6]) -> Pose {
+pub(crate) fn nudged(pose: &Pose, d: &[f64; 6]) -> Pose {
     let w = [d[0], d[1], d[2]];
     let angle = math::norm(w);
     let turn = match math::unit(w) {
@@ -258,54 +267,10 @@ fn nudged(pose: &Pose, d: [f64; 6]) -> Pose {
     }
 }
 
-/// Moves the pose until the marks land as close to their pixels as they can
-/// (Levenberg-Marquardt). The direct solution above balances the wrong error.
+/// Moves the pose until the marks land as close to their pixels as they can. The
+/// direct solution above balances the wrong error.
 fn refine(start: Pose, marks: &[([f64; 2], [f64; 2])], k: &Intrinsics) -> Pose {
-    const STEP: f64 = 1e-6;
-    let mut pose = start;
-    let mut damping = 1e-3;
-    for _ in 0..50 {
-        let Some(now) = misses(&pose, marks, k) else {
-            break;
-        };
-        let mut slopes = Vec::new();
-        for i in 0..6 {
-            let mut d = [0.0; 6];
-            d[i] = STEP;
-            match misses(&nudged(&pose, d), marks, k) {
-                Some(moved) => slopes.push(moved),
-                None => return pose,
-            }
-        }
-        let (mut a, mut b) = ([[0.0; 6]; 6], [0.0; 6]);
-        for (m, e) in now.iter().enumerate() {
-            for (axis, miss) in e.iter().enumerate() {
-                let g: [f64; 6] = std::array::from_fn(|i| (slopes[i][m][axis] - miss) / STEP);
-                for i in 0..6 {
-                    b[i] -= g[i] * miss;
-                    for j in 0..6 {
-                        a[i][j] += g[i] * g[j];
-                    }
-                }
-            }
-        }
-        for (i, row) in a.iter_mut().enumerate() {
-            row[i] *= 1.0 + damping;
-        }
-        let Some(d) = solve(a, b) else { break };
-        let next = nudged(&pose, d);
-        if rms(&next, marks, k) < rms(&pose, marks, k) {
-            pose = next;
-            damping *= 0.2;
-            if d.iter().all(|x| x.abs() < 1e-10) {
-                break;
-            }
-        } else {
-            damping *= 10.0;
-            if damping > 1e9 {
-                break;
-            }
-        }
-    }
-    pose
+    math::least_squares(start, nudged, |pose| {
+        misses(pose, marks, k).map(|m| m.into_iter().flatten().collect())
+    })
 }

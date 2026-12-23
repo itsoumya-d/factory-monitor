@@ -5,12 +5,14 @@
 //! [`ScanSession::finalise`] can make a [`ConfirmedLayout`], and the planner takes
 //! nothing else, so no robot is ever planned on sizes nobody checked.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::math::normal_cdf;
-use crate::measure::{local_sigma_m, measure, put_back, rescale};
+use crate::measure::{measure, put_back, rescale};
 use crate::types::{Layout, MeasureKind, MeasureStatus, Measurement};
 
 /// Error of a tape or laser reading, one standard deviation.
-const TAPE_SIGMA_M: f64 = 0.01;
+pub(crate) const TAPE_SIGMA_M: f64 = 0.01;
 /// "Looks right" from someone who knows the place, relative.
 const EYE_SIGMA: f64 = 0.05;
 /// Tape readings needed before anything may be planned.
@@ -23,6 +25,9 @@ const DISPUTE_SHARE: f64 = 0.08;
 /// A size is worth asking about when the chance that it is really on the other
 /// side of a robot's limit is at least this.
 const ASK_CHANCE: f64 = 0.05;
+/// A size read from marks counts as a tape reading only when the marks give it at
+/// least this well, relative. A vaguer one would agree with almost any number.
+pub(crate) const MAX_CHECK_SIGMA: f64 = 0.05;
 /// Two typed values this close are the same reading.
 const SAME_READING_M: f64 = 0.02;
 
@@ -110,6 +115,8 @@ pub enum SessionError {
     UnknownMeasurement(String),
     /// A length must be a positive number of metres.
     NotALength(f64),
+    /// This length was taped before the photo was marked, and the map was built on it.
+    AlreadyTaped(String),
 }
 
 impl std::fmt::Display for SessionError {
@@ -117,6 +124,10 @@ impl std::fmt::Display for SessionError {
         match self {
             Self::UnknownMeasurement(id) => write!(f, "There is no size called {id}."),
             Self::NotALength(v) => write!(f, "{v} is not a length in metres."),
+            Self::AlreadyTaped(id) => write!(
+                f,
+                "The size {id} was measured before the photo was marked. To change it, mark the photo again."
+            ),
         }
     }
 }
@@ -134,13 +145,36 @@ struct Given {
     insisted: bool,
 }
 
+/// What is known about a size that was read from marked photos.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct SizeNote {
+    /// Its own error before any answer, one standard deviation.
+    pub(crate) sigma_m: f64,
+    pub(crate) photos: BTreeSet<String>,
+}
+
+/// What a session knows from the start when its map was read from marked photos.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct Marked {
+    pub(crate) sizes: BTreeMap<String, SizeNote>,
+    /// Lengths the owner taped before marking. The first is the longest one on the
+    /// floor. It stands for all of them as one tape reading, because the map was
+    /// built to agree with them.
+    pub(crate) taped: Vec<Measurement>,
+}
+
 /// One tape reading set against the scan.
 #[derive(Debug, Clone, Copy)]
 struct Reading {
-    given: usize,
+    /// Index into the answers. `None` for the length the map was built on.
+    given: Option<usize>,
     scan_m: f64,
     said_m: f64,
     sigma_m: f64,
+    /// Well enough known in the scan to count as a check.
+    sharp: bool,
 }
 
 impl Reading {
@@ -156,10 +190,12 @@ impl Reading {
 struct Fit {
     scale: f64,
     sigma: f64,
-    /// Tape readings that agree with the scale.
+    /// Tape readings that agree with the scale and are sharp enough to tell.
     agreed: usize,
-    /// Index into `given`, and the size the rest points to.
-    disputed: Vec<(usize, f64)>,
+    /// The answers that agree, sharp or not.
+    trusted: Vec<usize>,
+    /// [`Reading::given`], and the size the rest points to.
+    disputed: Vec<(Option<usize>, f64)>,
 }
 
 /// Best scale for pairs of (scan, said, sigma), in the least-squares sense.
@@ -180,6 +216,12 @@ pub struct ScanSession {
     scan: Layout,
     prior_scale_sigma: f64,
     given: Vec<Given>,
+    /// Only for maps read from marked photos.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    marked: Option<Marked>,
 }
 
 impl ScanSession {
@@ -194,6 +236,21 @@ impl ScanSession {
                 1.0
             },
             given: Vec::new(),
+            marked: None,
+        }
+    }
+
+    /// A session on a map read from marked photos, see [`crate::marks`].
+    ///
+    /// Three things differ from a depth scan. Every size has its own error instead of
+    /// one grid cell for all. The taped marks on the floor already are one tape
+    /// reading, so one more settles a photo, but each photo needs its own. And the
+    /// cameras have no say of their own about the scale, since it was typed in: when
+    /// the new reading clashes with the old, both are named.
+    pub(crate) fn from_marked(layout: Layout, marked: Marked) -> Self {
+        Self {
+            marked: Some(marked),
+            ..Self::new(layout, 1.0)
         }
     }
 
@@ -206,6 +263,9 @@ impl ScanSession {
             && !(v.is_finite() && v > 0.0)
         {
             return Err(SessionError::NotALength(v));
+        }
+        if self.taped().iter().any(|m| m.id == id) {
+            return Err(SessionError::AlreadyTaped(id.to_owned()));
         }
         let fit = self.fit();
         let now = self.sizes(&fit);
@@ -222,7 +282,7 @@ impl ScanSession {
             && fit
                 .disputed
                 .iter()
-                .filter_map(|(i, _)| self.given.get(*i))
+                .filter_map(|(i, _)| self.given.get((*i)?))
                 .any(|g| g.id == id && same_again(g));
         let given = Given {
             id: id.to_owned(),
@@ -240,27 +300,54 @@ impl ScanSession {
         self.given.retain(|g| g.id != id);
     }
 
+    /// Lengths taped before the photos were marked. Empty for other scans.
+    fn taped(&self) -> &[Measurement] {
+        self.marked.as_ref().map_or(&[], |m| &m.taped)
+    }
+
+    /// Every size when the scan is stretched by `scale`, known to `scale_sigma`.
+    fn stretched(&self, scale: f64, scale_sigma: f64) -> Vec<Measurement> {
+        let mut out = measure(&rescale(&self.scan, scale), scale_sigma);
+        if let Some(marked) = &self.marked {
+            for m in &mut out {
+                if let Some(note) = marked.sizes.get(&m.id) {
+                    m.sigma_m = (scale_sigma * m.value_m).hypot(scale * note.sigma_m);
+                }
+            }
+            out.retain(|m| marked.taped.iter().all(|t| t.id != m.id));
+        }
+        out
+    }
+
     /// Tape readings, with the scan's own value beside each.
     fn readings(&self) -> Vec<Reading> {
-        let local = local_sigma_m(&self.scan);
-        let sizes = measure(&self.scan, 0.0);
-        self.given
+        let sizes = self.stretched(1.0, 0.0);
+        let base = self.taped().first().map(|m| Reading {
+            given: None,
+            scan_m: m.value_m,
+            said_m: m.value_m,
+            sigma_m: TAPE_SIGMA_M,
+            sharp: true,
+        });
+        let answers = self
+            .given
             .iter()
             .enumerate()
             .filter_map(|(given, g)| match g.answer {
                 // A stored session may have been edited by hand, so check again.
                 Answer::Measured(said_m) if said_m.is_finite() && said_m > 0.0 => {
-                    let scan_m = sizes.iter().find(|m| m.id == g.id)?.value_m;
-                    (scan_m > 0.0).then(|| Reading {
-                        given,
-                        scan_m,
+                    let m = sizes.iter().find(|m| m.id == g.id)?;
+                    (m.value_m > 0.0).then(|| Reading {
+                        given: Some(given),
+                        scan_m: m.value_m,
                         said_m,
-                        sigma_m: TAPE_SIGMA_M.hypot(local * said_m / scan_m),
+                        sigma_m: TAPE_SIGMA_M.hypot(m.sigma_m * said_m / m.value_m),
+                        sharp: self.sharp(m),
                     })
                 }
                 _ => None,
-            })
-            .collect()
+            });
+        base.into_iter().chain(answers).collect()
     }
 
     /// Finds the one scale that most readings share, then sets the rest against it.
@@ -289,6 +376,7 @@ impl ScanSession {
                 scale,
                 sigma,
                 agreed: 0,
+                trusted: Vec::new(),
                 disputed: Vec::new(),
             };
         };
@@ -302,15 +390,27 @@ impl ScanSession {
                 .chain(eye)
                 .chain(std::iter::once(prior)),
         );
-        let mut disputed: Vec<(usize, f64)> = (0..readings.len())
+        // Two readings that differ by more than chance, but too little to dispute,
+        // leave the scale in doubt by about as much as they differ.
+        let worse = match members.len() {
+            n @ 2.. if self.marked.is_some() => {
+                let miss = |r: &Reading| ((r.said_m - scale * r.scan_m) / r.sigma_m).powi(2);
+                let chi2: f64 = members.iter().map(|&i| miss(&readings[i])).sum();
+                (chi2 / (n - 1) as f64).sqrt().max(1.0)
+            }
+            _ => 1.0,
+        };
+        let sigma = worse * sigma;
+        let mut disputed: Vec<(Option<usize>, f64)> = (0..readings.len())
             .filter(|i| !members.contains(i))
             .map(|i| (readings[i].given, scale * readings[i].scan_m))
             .collect();
         // An equally large camp that the cameras find about as likely: we can't
-        // tell which side is wrong, so both must be measured again.
+        // tell which side is wrong, so both must be measured again. Marked photos
+        // have their scale from a tape alone, so there the cameras can't help at all.
         let rival = camps.iter().find(|(m, d)| {
             m.len() == members.len()
-                && (d - distance).abs() < 4.0
+                && (self.marked.is_some() || (d - distance).abs() < 4.0)
                 && !m.iter().any(|i| members.contains(i))
         });
         if let Some((others, _)) = rival {
@@ -325,7 +425,8 @@ impl ScanSession {
         Fit {
             scale,
             sigma,
-            agreed: members.len(),
+            agreed: members.iter().filter(|&&i| readings[i].sharp).count(),
+            trusted: members.iter().filter_map(|&i| readings[i].given).collect(),
             disputed,
         }
     }
@@ -335,7 +436,8 @@ impl ScanSession {
         if g.answer != Answer::LooksRight || g.shown_m <= 0.0 || !g.shown_m.is_finite() {
             return None;
         }
-        let scan = measure(&self.scan, 0.0)
+        let scan = self
+            .stretched(1.0, 0.0)
             .into_iter()
             .find(|m| m.id == g.id)?
             .value_m;
@@ -343,17 +445,17 @@ impl ScanSession {
     }
 
     fn sizes(&self, fit: &Fit) -> Vec<Measurement> {
-        let mut sizes = measure(&rescale(&self.scan, fit.scale), fit.sigma / fit.scale);
-        let raw = measure(&self.scan, 0.0);
+        let mut sizes = self.stretched(fit.scale, fit.sigma / fit.scale);
+        let raw = self.stretched(1.0, 0.0);
         for (m, scan) in sizes.iter_mut().zip(&raw) {
             let scan_value_m = scan.value_m;
-            if fit.agreed > 0 {
+            if !fit.trusted.is_empty() {
                 m.status = MeasureStatus::Rescaled { scan_value_m };
             }
             let Some((i, g)) = self.given.iter().enumerate().find(|(_, g)| g.id == m.id) else {
                 continue;
             };
-            let disputed = fit.disputed.iter().any(|d| d.0 == i);
+            let disputed = fit.disputed.iter().any(|d| d.0 == Some(i));
             match g.answer {
                 Answer::LooksRight if (m.value_m / g.shown_m - 1.0).abs() <= EYE_SIGMA => {
                     m.status = MeasureStatus::Confirmed;
@@ -372,6 +474,7 @@ impl ScanSession {
                 _ => {}
             }
         }
+        sizes.extend_from_slice(self.taped());
         sizes
     }
 
@@ -408,11 +511,21 @@ impl ScanSession {
             .disputed
             .iter()
             .filter_map(|(i, expected)| {
+                let Some(i) = i else {
+                    return self.taped().first().map(|m| redo_the_marks(m, *expected));
+                };
                 let g = self.given.get(*i).filter(|g| !g.insisted)?;
                 let m = sizes.iter().find(|m| m.id == g.id)?;
                 Some(Question {
                     measurement_id: g.id.clone(),
-                    prompt: format!("Please measure this again. {}", ask(m)),
+                    prompt: format!(
+                        "Please measure this again. {}{}",
+                        ask(m),
+                        match self.note(&m.id) {
+                            Some(_) => " If you get the same number, mark its photo again.",
+                            None => "",
+                        }
+                    ),
                     why: format!(
                         "Your number does not fit the other sizes. They point to {expected:.2} metres."
                     ),
@@ -420,9 +533,12 @@ impl ScanSession {
                 })
             })
             .collect();
-        let missing = NEED_TAPED.saturating_sub(fit.agreed);
-        if missing > 0 {
-            out.extend(self.scale_questions(&sizes, missing));
+        let mut missing: Vec<Option<&str>> = self.unchecked(&fit).into_iter().map(Some).collect();
+        if missing.is_empty() {
+            missing = vec![None; NEED_TAPED.saturating_sub(fit.agreed)];
+        }
+        if !missing.is_empty() {
+            out.extend(self.scale_questions(&sizes, &missing));
             return out;
         }
         let mut close: Vec<Question> = sizes
@@ -454,9 +570,38 @@ impl ScanSession {
         out
     }
 
-    /// The longest sizes in clearly different directions: a long length pins the
-    /// scale best, and two directions expose a stretched scan.
-    fn scale_questions(&self, sizes: &[Measurement], count: usize) -> Vec<Question> {
+    /// Whether a size is known well enough to check anything.
+    fn sharp(&self, m: &Measurement) -> bool {
+        self.marked.is_none() || m.sigma_m <= MAX_CHECK_SIGMA * m.value_m
+    }
+
+    /// What the marks say about a size. `None` for other scans.
+    fn note(&self, id: &str) -> Option<&SizeNote> {
+        self.marked.as_ref()?.sizes.get(id)
+    }
+
+    /// Marked photos that some size was read from and no tape reading has checked yet.
+    fn unchecked(&self, fit: &Fit) -> BTreeSet<&str> {
+        fn photos<'a>(notes: impl Iterator<Item = &'a SizeNote>) -> impl Iterator<Item = &'a str> {
+            notes.flat_map(|n| n.photos.iter().map(String::as_str))
+        }
+        let all = self.marked.iter().flat_map(|m| m.sizes.values());
+        let taped = fit
+            .trusted
+            .iter()
+            .filter_map(|&i| self.note(&self.given.get(i)?.id));
+        let mut open: BTreeSet<&str> = photos(all).collect();
+        for photo in photos(taped) {
+            open.remove(photo);
+        }
+        open
+    }
+
+    /// One question for each entry of `wants`: a size read from that photo, or any
+    /// size good enough to check the scale. The best are long for their error, which
+    /// pins the scale, and run in clearly different directions, which exposes a
+    /// stretched scan.
+    fn scale_questions(&self, sizes: &[Measurement], wants: &[Option<&str>]) -> Vec<Question> {
         let direction = |m: &Measurement| {
             let d = crate::math::sub(m.line[1], m.line[0]);
             crate::math::unit(d).unwrap_or_default()
@@ -469,10 +614,22 @@ impl ScanSession {
         let mut open: Vec<&Measurement> = sizes
             .iter()
             .filter(|m| !self.given.iter().any(|g| g.id == m.id))
+            .filter(|m| self.taped().iter().all(|t| t.id != m.id))
             .collect();
-        open.sort_by(|a, b| b.value_m.total_cmp(&a.value_m));
-        let mut out = Vec::new();
-        for _ in 0..count {
+        open.sort_by(|a, b| (b.value_m / b.sigma_m).total_cmp(&(a.value_m / a.sigma_m)));
+        let from = |m: &Measurement, photo: &str| {
+            self.note(&m.id).is_some_and(|n| n.photos.contains(photo))
+        };
+        let mut out: Vec<Question> = Vec::new();
+        let mut picked: Vec<&Measurement> = Vec::new();
+        for want in wants {
+            if want.is_some_and(|p| picked.iter().any(|m| from(m, p))) {
+                continue;
+            }
+            let fits = |m: &&Measurement| match want {
+                Some(photo) => from(m, photo),
+                None => self.sharp(m),
+            };
             let fresh = |m: &&Measurement| {
                 taken.iter().all(|t| {
                     crate::math::dot(*t, direction(m)).abs() < std::f64::consts::FRAC_1_SQRT_2
@@ -480,17 +637,21 @@ impl ScanSession {
             };
             let Some(i) = open
                 .iter()
-                .position(fresh)
-                .or((!open.is_empty()).then_some(0))
+                .position(|m| fits(m) && fresh(m))
+                .or_else(|| open.iter().position(fits))
             else {
-                break;
+                continue;
             };
             let m = open.remove(i);
             taken.push(direction(m));
+            picked.push(m);
             out.push(Question {
                 measurement_id: m.id.clone(),
                 prompt: ask(m),
-                why: "This sets the scale of the whole map.".into(),
+                why: match want {
+                    Some(photo) => format!("This checks photo {photo}."),
+                    None => "This sets the scale of the whole map.".into(),
+                },
                 urgency: 1.0,
             });
         }
@@ -527,13 +688,22 @@ impl ScanSession {
     pub fn finalise(&self) -> Result<ConfirmedLayout, Vec<Blocker>> {
         let fit = self.fit();
         let mut blockers = Vec::new();
-        if fit.agreed < NEED_TAPED {
+        let need = NEED_TAPED.max(fit.agreed + self.unchecked(&fit).len());
+        if fit.agreed < need {
             blockers.push(Blocker::NeedMoreLengths {
                 have: fit.agreed,
-                need: NEED_TAPED,
+                need,
             });
         }
         for (i, expected_m) in &fit.disputed {
+            let Some(i) = i else {
+                blockers.extend(self.taped().first().map(|m| Blocker::Disagreement {
+                    measurement_id: m.id.clone(),
+                    said_m: m.value_m,
+                    expected_m: *expected_m,
+                }));
+                continue;
+            };
             if let Some(g) = self.given.get(*i)
                 && let Answer::Measured(said_m) = g.answer
                 && !g.insisted
@@ -570,6 +740,20 @@ impl ScanSession {
     }
 }
 
+/// The length the map was built on is in doubt. A new value can't be put into the
+/// finished map, so the marks have to be made again.
+fn redo_the_marks(m: &Measurement, expected_m: f64) -> Question {
+    Question {
+        measurement_id: m.id.clone(),
+        prompt: format!(
+            "Please measure your marks on the floor again. You gave {:.2} metres. If that was wrong, mark the photo again with the right lengths.",
+            m.value_m
+        ),
+        why: format!("The other sizes point to {expected_m:.2} metres."),
+        urgency: 1.0,
+    }
+}
+
 /// The question itself, with what the scan says, in words that can be read aloud.
 fn ask(m: &Measurement) -> String {
     let what = m.label.split_once(" of ").map_or(m.label.as_str(), |p| p.1);
@@ -583,6 +767,7 @@ fn ask(m: &Measurement) -> String {
         MeasureKind::StationWidth | MeasureKind::DoorWidth => format!("How wide is this: {what}?"),
         MeasureKind::StationHeight => format!("How high is this: {what}?"),
         MeasureKind::GapWidth => format!("How wide is this at its narrowest: {}?", m.label),
+        MeasureKind::Reference => format!("How long is this: {}?", m.label),
     };
     format!(
         "{question} The scan says {:.2} metres, give or take {:.0} centimetres.",

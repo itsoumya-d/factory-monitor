@@ -364,7 +364,7 @@ fn square_to_walls(rig: &mut Rig, options: &ScanOptions) -> Result<Bounds, ScanE
     let edge = |i: usize| {
         sides[i].or_else(|| {
             let mut along: Vec<f64> = floor.iter().map(|s| s.at(i / 2)).collect();
-            Some(if i.is_multiple_of(2) {
+            Some(if i % 2 == 0 {
                 quantile(&mut along, 0.005)? - pad
             } else {
                 quantile(&mut along, 0.995)? + pad
