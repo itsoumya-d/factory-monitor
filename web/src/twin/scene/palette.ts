@@ -1,0 +1,37 @@
+/**
+ * A scale model on a green cutting mat. Orange belongs to robots and nothing else,
+ * yellow to the tape measure and nothing else, red to a robot that stops for a person.
+ */
+export const PAINT = {
+  robot: "#ff5a1f",
+  robotDark: "#c93c0b",
+  tape: "#ffd02b",
+  tapeInk: "#1a1a14",
+  stop: "#d5123a",
+
+  mat: "#1f6d57",
+  ink: "#22302d",
+  rubber: "#2a2f30",
+  board: "#fbfaf5",
+  cut: "#9db0a8",
+  steel: "#c3cdcd",
+  steelDark: "#8c9a9b",
+  white: "#f1f2ee",
+  petrol: "#2f6f7e",
+  petrolDark: "#214f5b",
+  water: "#8fc7d6",
+  glass: "#bfe3ea",
+  wood: "#d9b483",
+  woodDark: "#b98d58",
+  carton: "#cfa26d",
+  cartonTape: "#e9d2ab",
+  rack: "#31546b",
+  shelf: "#e6e4da",
+  film: "#dcebee",
+  cap: "#3f8fb0",
+  wall: "#f7f6f0",
+  skin: "#c98f66",
+  cloth: "#35474f",
+  vest: "#e9efe9",
+  exit: "#2e9e63",
+} as const;
