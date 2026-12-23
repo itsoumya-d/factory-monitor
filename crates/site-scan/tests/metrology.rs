@@ -47,8 +47,8 @@ fn clean_marks_give_back_the_camera() {
     let (k, pose) = camera();
     let cal =
         FloorCalibration::from_floor_points(&marks(&k, &pose, 0.0, &mut Rng::new(1)), &k).unwrap();
-    for i in 0..3 {
-        assert!((cal.pose().t[i] - pose.t[i]).abs() < 1e-6);
+    for (got, want) in cal.pose().t.iter().zip(pose.t) {
+        assert!((got - want).abs() < 1e-6);
     }
     assert!(cal.reprojection_rms_px() < 1e-6);
     let p = cal.floor_point(pixel(&k, &pose, [5.5, 4.0, 0.0])).unwrap();

@@ -667,7 +667,9 @@ fn a_side_typed_three_times_too_long_is_never_planned_on() {
             let Ok(read) = p.read() else { continue };
             got_past_the_photo += 1;
             let (_, done) = answer_all(&mut read.session(), &truth);
-            let blockers = done.err().expect("planned on a stretched map");
+            let Err(blockers) = done else {
+                panic!("planned on a stretched map");
+            };
             assert!(!disputed(&blockers).is_empty(), "{blockers:?}");
         }
     }
