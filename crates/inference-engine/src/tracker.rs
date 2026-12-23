@@ -4,8 +4,8 @@
 //! buffer.
 //!
 //! Determinism notes: detections are stably sorted by score (DESC); each
-//! association stage runs `lapjv` on a square cost matrix (1 − IoU, ∞ for
-//! gate-failures) which returns the unique optimal assignment for our input
+//! association stage runs `lapjv` on a square cost matrix (1 − IoU, a large
+//! constant for gate-failures) which returns the unique optimal assignment for our input
 //! unless gates tie — and then the first (highest-score) detection wins by
 //! construction of the stable sort.
 
@@ -81,6 +81,9 @@ pub struct TrackedBox {
     pub prev_centroid: Option<[f32; 2]>,
     /// Current-frame centroid.
     pub centroid: [f32; 2],
+    /// Frames since a detection last backed this track. 0 = seen in this
+    /// frame; anything else is a prediction.
+    pub missed_frames: u32,
 }
 
 impl TrackedBox {
@@ -205,9 +208,15 @@ pub fn iou_xyxy(a: &[f32; 4], b: &[f32; 4]) -> f32 {
     }
 }
 
+/// Cost of a pair that failed its gate, and of padding. Far above any sum of
+/// real costs (each ≤ 1), yet finite: `lapjv` subtracts costs from each other,
+/// and ∞ − ∞ would hand back a scrambled assignment as soon as a few objects
+/// are in view.
+const FORBIDDEN: f64 = 1.0e4;
+
 /// Row → column optimal assignment over a square cost matrix. Rows/columns
-/// whose index exceeds the real count are padding (∞). Returns `Some(col)`
-/// for each real row that got a real, finite column.
+/// whose index exceeds the real count are padding. Returns `Some(col)` for
+/// each real row that got a real, allowed column.
 fn assign_square(
     square: &Matrix<f64>,
     n_rows: usize,
@@ -217,24 +226,23 @@ fn assign_square(
     if dim == 0 {
         return Ok(Vec::new());
     }
-    let has_finite = square.iter().any(|v| v.is_finite());
-    if !has_finite {
+    if square.iter().all(|&v| v >= FORBIDDEN) {
         return Ok(vec![None; dim]);
     }
     let (x, _y) = lapjv(square).map_err(|e| InferenceError::Assignment(e.to_string()))?;
     let mut out = vec![None; dim];
     for (row, col) in x.iter().enumerate() {
-        if row < n_rows && *col < n_cols && square[(row, *col)].is_finite() {
+        if row < n_rows && *col < n_cols && square[(row, *col)] < FORBIDDEN {
             out[row] = Some(*col);
         }
     }
     Ok(out)
 }
 
-/// Square cost matrix of the gated IoU costs; ∞ cells exclude a pair.
+/// Square cost matrix of the gated IoU costs.
 fn decay_cost_matrix(row_boxes: &[[f32; 4]], col_boxes: &[[f32; 4]], gate: f32) -> Matrix<f64> {
     let n = row_boxes.len().max(col_boxes.len());
-    let mut m: Matrix<f64> = Matrix::from_elem((n, n), f64::INFINITY);
+    let mut m: Matrix<f64> = Matrix::from_elem((n, n), FORBIDDEN);
     for (r, rb) in row_boxes.iter().enumerate() {
         for (c, cb) in col_boxes.iter().enumerate() {
             let iou = iou_xyxy(rb, cb);
@@ -490,6 +498,7 @@ impl ByteTracker {
                 state: track.state,
                 prev_centroid: Self::prev_centroid(track, frame),
                 centroid: track.kf.centroid(),
+                missed_frames: track.since_hit,
             });
         }
         Ok(out)
@@ -593,6 +602,17 @@ mod tests {
     }
 
     #[test]
+    fn predictions_are_told_apart_from_sightings() {
+        let mut tr = ByteTracker::new(TrackParams::docs_default());
+        let seen = [det_bbox(0.0, 0.0, 40.0, 100.0, 0.9, 0)];
+        tr.update(&seen).unwrap();
+        assert_eq!(tr.update(&seen).unwrap()[0].missed_frames, 0);
+        assert_eq!(tr.update(&[]).unwrap()[0].missed_frames, 1);
+        assert_eq!(tr.update(&[]).unwrap()[0].missed_frames, 2);
+        assert_eq!(tr.update(&seen).unwrap()[0].missed_frames, 0);
+    }
+
+    #[test]
     fn zombie_killed_after_double_buffer() {
         let mut tr = ByteTracker::new(TrackParams::from_thresholds(0.50, 2));
         tr.update(&[det_bbox(0.0, 0.0, 100.0, 100.0, 0.9, 0)])
@@ -623,6 +643,42 @@ mod tests {
             assert!(left.centroid[0] < 200.0);
         }
         assert_eq!(tr.confirmed_ids().len(), 2);
+    }
+
+    #[test]
+    fn a_dozen_people_keep_their_ids_while_others_come_and_go() {
+        let mut tr = ByteTracker::new(TrackParams::from_thresholds(0.45, 15));
+        let person = |i: u32, t: u32| {
+            let x = 60.0 * i as f32 + 3.0 * t as f32;
+            det_bbox(x, 100.0, x + 40.0, 200.0, 0.9, 0)
+        };
+        let mut first = Vec::new();
+        for t in 0..60 {
+            // The last two are missing every third frame, and a stranger
+            // shows up elsewhere now and then.
+            let mut dets: Vec<Detection> = (0..12)
+                .filter(|&i| i < 10 || t % 3 != 0)
+                .map(|i| person(i, t))
+                .collect();
+            if t % 5 == 0 {
+                dets.push(det_bbox(900.0, 500.0, 930.0, 560.0, 0.6, 0));
+            }
+            let out = tr.update(&dets).unwrap();
+            let id_at = |i: u32| {
+                let b = person(i, t).bbox_xyxy;
+                out.iter()
+                    .filter(|o| o.missed_frames == 0)
+                    .find(|o| iou_xyxy(&o.bbox_xyxy, &b) > 0.7)
+                    .map(|o| o.track_id)
+            };
+            let ids: Vec<Option<TrackId>> = (0..10).map(id_at).collect();
+            if t == 1 {
+                first = ids;
+                assert!(first.iter().all(Option::is_some));
+            } else if t > 1 {
+                assert_eq!(ids, first, "frame {t}");
+            }
+        }
     }
 
     #[test]

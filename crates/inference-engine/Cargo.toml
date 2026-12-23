@@ -8,6 +8,9 @@ rust-version.workspace = true
 [features]
 default = []
 itest = []
+# Real person detector through ONNX Runtime. The library is opened at run time
+# (`ORT_DYLIB_PATH`), so the build itself downloads nothing.
+onnx = ["dep:ort"]
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -27,6 +30,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
+
+[dependencies.ort]
+version = "2.0.0-rc.14"
+default-features = false
+features = ["std", "load-dynamic"]
+optional = true
 
 [dev-dependencies]
 rl-controller = { path = "../rl-controller", version = "0.1.0" }
