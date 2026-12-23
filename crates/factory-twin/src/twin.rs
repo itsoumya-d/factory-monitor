@@ -242,9 +242,14 @@ impl Twin {
     /// of the other jobs. It is kept only if it passes.
     pub fn try_program(
         &mut self,
-        plan: Plan,
+        mut plan: Plan,
         hours: Option<f64>,
     ) -> Result<AuthorOutcome, TwinError> {
+        // Ids like this one mark the standard programs. A copy that somebody changed
+        // is theirs.
+        if plan.id.ends_with("-template") {
+            plan.id = format!("{}-own", plan.job_id);
+        }
         let outcome = self.with_world(|world, kept| {
             let job = plan.job_id.clone();
             let mut options = SimOptions::for_world(world);

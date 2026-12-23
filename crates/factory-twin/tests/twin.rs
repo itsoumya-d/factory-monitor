@@ -115,6 +115,16 @@ fn a_program_is_kept_only_when_it_passes_and_goes_when_a_size_changes() {
     assert_eq!(out["report"]["collisions"], 0);
     let state = call(&mut site, "state", json!({}));
     assert_eq!(state["programs"].as_array().unwrap().len(), 1);
+    // It is this job's own program now, though it began as a copy of the standard one.
+    let label = &state["brief"]["jobs"][0]["label"];
+    let standard = out["rounds"][0]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["code"] == "standard_program")
+        .unwrap()["message"]
+        .to_string();
+    assert!(!standard.contains(label.as_str().unwrap()), "{standard}");
     let order = call(
         &mut site,
         "export",

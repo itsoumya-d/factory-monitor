@@ -75,7 +75,8 @@ const quoted = (text: string) => JSON.stringify(text.replace(/\s+/g, " ").trim()
 
 export function prompt(briefing: string, current: Plan | null, wish: string, last: { answer: unknown; findings: Finding[] } | null): string {
   const parts = [briefing];
-  if (current) parts.push(`## The program that runs now\n${JSON.stringify(current)}`);
+  // The engine writes `null` for what is not set, which the briefing doesn't know.
+  if (current) parts.push(`## The program that runs now\n${JSON.stringify(current, (_, v: unknown) => v ?? undefined)}`);
   parts.push(
     `## What the owner wants changed\nThe owner of the factory said: ${quoted(wish)}\nChange the program so that it does this, and leave everything else as it is. If the steps can't do what the owner wants, do the closest thing they can.`,
   );
