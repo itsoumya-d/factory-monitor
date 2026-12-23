@@ -17,6 +17,7 @@ members = [
     "crates/site-scan",
     "crates/robot-planner",
     "crates/robot-programs",
+    "crates/floor-watch",
 ]
 
 [workspace.package]

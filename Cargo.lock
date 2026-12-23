@@ -2966,6 +2966,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "floor-watch"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "common-types",
+ "compliance-guard",
+ "inference-engine",
+ "ingestion-cctv",
+ "serde",
+ "serde_json",
+ "site-scan",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "flume"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3897,7 +3914,8 @@ dependencies = [
  "common-types",
  "lapjv",
  "nalgebra",
- "ndarray",
+ "ndarray 0.16.1",
+ "ort",
  "proptest",
  "rl-controller",
  "serde",
@@ -4208,7 +4226,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f66c977eaa63543f7d7bae335c66c46657ca973091340aff72ff141a50c0bfb3"
 dependencies = [
  "log",
- "ndarray",
+ "ndarray 0.16.1",
  "num-traits",
 ]
 
@@ -4238,6 +4256,16 @@ name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
 dependencies = [
  "cfg-if",
  "windows-link 0.2.1",
@@ -4672,6 +4700,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndarray"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "520080814a7a6b4a6e9070823bb24b4531daac8c4627e08ba5de8c5ef2f2752d"
+dependencies = [
+ "matrixmultiply",
+ "num-complex",
+ "num-integer",
+ "num-traits",
+ "portable-atomic",
+ "portable-atomic-util",
+ "rawpointer",
+]
+
+[[package]]
 name = "ndk"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5005,8 +5048,11 @@ version = "2.0.0-rc.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08ca9287c05aace7e95250104a00d54b7da0fc9ac5f25efa424b80827d2e25eb"
 dependencies = [
+ "libloading 0.9.1",
+ "ndarray 0.17.2",
  "ort-sys",
  "smallvec",
+ "tracing",
 ]
 
 [[package]]
@@ -7241,7 +7287,7 @@ checksum = "d350d5788fa94d560d92269266a50efc77b036bfca6675e420b64df7b3211f37"
 dependencies = [
  "js-sys",
  "libc",
- "libloading",
+ "libloading 0.8.9",
  "memfd",
  "memmap2",
  "serde",

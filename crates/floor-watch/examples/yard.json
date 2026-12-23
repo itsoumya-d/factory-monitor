@@ -1,0 +1,23 @@
+{
+  "camera": "yard",
+  "picture": [768, 576],
+  "pictures_per_second": 5,
+  "utc_offset_minutes": 330,
+  "working_hours": { "start": "08:00", "end": "18:00" },
+  "areas": [
+    {
+      "id": "road",
+      "label": "Road",
+      "outline": { "pixels": [[0, 195], [290, 212], [480, 197], [660, 110], [768, 90], [768, 495], [440, 365], [215, 272], [0, 240]] }
+    },
+    {
+      "id": "lawn",
+      "label": "Lawn",
+      "no_go": true,
+      "outline": { "pixels": [[0, 243], [210, 275], [435, 370], [768, 500], [768, 576], [0, 576]] }
+    }
+  ],
+  "shelves": [
+    { "id": "bag", "label": "Bag on the lawn", "pixels": [[60, 490], [170, 490], [170, 535], [60, 535]] }
+  ]
+}
