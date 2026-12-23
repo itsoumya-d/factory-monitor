@@ -217,7 +217,8 @@ pub fn empty_room_baseline_audit(probe: &EspCsiProbe) -> Result<Verdict, AuditEr
     let row_means: Vec<f32> = probe.amplitude_matrix.iter().map(|row| mean(row)).collect();
     let m = mean(&row_means);
     // Echo-scale band: 1e-2 .. 8.0 normalised amplitude units.
-    if m < 0.05 || m > 8.0 {
+    // `contains` is false for NaN, so a non-finite capture fails closed.
+    if !(0.05..=8.0).contains(&m) {
         return Ok(Verdict::Fail);
     }
     let cv = {
@@ -459,6 +460,15 @@ mod tests {
         let mut p = calm_empty_probe();
         p.amplitude_matrix[10][0] += 15.0; // someone was in the "empty" room
         p.amplitude_matrix[20][0] += 10.0;
+        assert_eq!(empty_room_baseline_audit(&p), Ok(Verdict::Fail));
+    }
+
+    #[test]
+    fn empty_room_fails_closed_on_non_finite_amplitudes() {
+        // A NaN sample must fail the audit, never pass it: an unreadable
+        // capture cannot vouch for an empty room.
+        let mut p = calm_empty_probe();
+        p.amplitude_matrix[5][3] = f32::NAN;
         assert_eq!(empty_room_baseline_audit(&p), Ok(Verdict::Fail));
     }
 

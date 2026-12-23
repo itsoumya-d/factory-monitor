@@ -33,11 +33,14 @@ impl JsonSchemaSpec {
 
 fn validate(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
     if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-        return values
-            .iter()
-            .any(|v| v == value)
-            .ok_or_else(|| format!("{path}: value {value} not in enum [{}]", list_of(values)))
-            .map(|_| ());
+        return if values.iter().any(|v| v == value) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{path}: value {value} not in enum [{}]",
+                list_of(values)
+            ))
+        };
     }
     match schema.get("type").and_then(Value::as_str) {
         Some("object") => {

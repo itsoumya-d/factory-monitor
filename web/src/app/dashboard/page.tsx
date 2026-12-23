@@ -13,12 +13,11 @@ export default function DashboardPage() {
   const zones = useMemo(() => [...countsMap.values()], [countsMap]);
   const health = useMemo(() => [...healthMap.values()], [healthMap]);
 
-  // Demo zones appear the first time the feed opens.
+  // Placeholder zones (count 0) so the grid is not empty before the first
+  // event arrives; real counts replace them as count_event frames come in.
   useEffect(() => {
     if (zones.length === 0) {
-      useLive.api.store.getState().peek("line_1");
-      useLive.api.store.getState().peek("line_2");
-      useLive.api.store.getState().peek("dock_gate");
+      useLive.api.store.getState().ensureZones(["line_1", "line_2", "dock_gate"]);
     }
   }, [zones.length]);
 

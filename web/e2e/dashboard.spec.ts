@@ -5,11 +5,13 @@ test("dashboard shell: nav, headline counters and dead-WS honest chip", async ({
   interceptBackend(page);
   await page.goto("/dashboard");
 
-  // App chrome.
-  await expect(page.locator("header")).toContainText("Shado");
-  await expect(page.locator("header")).toContainText("Live ops");
-  await expect(page.locator("header")).toContainText("Review");
-  await expect(page.locator("header")).toContainText("ROI editor");
+  // App chrome. The zone cards render their own <header> elements, so scope
+  // the assertions to the app shell's header, which comes first in the DOM.
+  const chrome = page.locator("header").first();
+  await expect(chrome).toContainText("Shado");
+  await expect(chrome).toContainText("Live ops");
+  await expect(chrome).toContainText("Review");
+  await expect(chrome).toContainText("ROI editor");
 
   // No WS backend → the connection chip must say reconnecting, not live.
   await expect(page.getByTestId("conn-state")).toContainText("reconnecting", {

@@ -1,16 +1,25 @@
 # Shado — Self-Correcting Multimodal Monitoring Engine
 
-A production-grade platform that monitors shops, factories and other venues using synchronized **RTSP CCTV video** and **Wi-Fi Channel State Information (CSI)** radio signals, counts real-world events through **multimodal sensor fusion**, and self-corrects via a **human-in-the-loop Reinforcement Learning (RL) + active learning** feedback loop that fine-tunes the vision model overnight.
+A Rust workspace for a platform that would monitor shops, factories and other venues using synchronized **CCTV video** and **Wi-Fi Channel State Information (CSI)** radio signals, count real-world events through **multimodal sensor fusion**, and self-correct via a **human-in-the-loop Reinforcement Learning (RL) + active learning** feedback loop. The tracking, fusion, RL guardrails, API and dashboard are built and tested; the vision model itself is not (see *What is real today* below).
 
-On top of that product, Shado ships the **Universal Multimodal Spatial Intelligence Platform** (docs/17): an industry-agnostic, privacy-first five-layer sensing/fusion/compliance stack where the factory is vertical #1 (QSR drive-through, retail-warehouse, and healthcare variants already have first-class contract templates). **If a venue has cameras and a Wi-Fi network, it ships.**
+On top of that product, Shado ships the **Universal Multimodal Spatial Intelligence Platform** (docs/17): an industry-agnostic, privacy-first five-layer sensing/fusion/compliance stack where the factory is vertical #1 (QSR drive-through, retail-warehouse, and healthcare variants already have first-class contract templates). The design goal: a venue with cameras and a Wi-Fi network is onboarded by configuration, not code.
 
 [![CI](https://github.com/itsoumya-d/factory-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/itsoumya-d/factory-monitor/actions/workflows/ci.yml)
 
-**Status: implemented and green.** Phase 1–6 (ingestion → inference → RL → VLM → API → DB) plus Platform deliverables D1–D5 are merged to `main`; the workspace runs **434 tests** (+50 web vitest +8 Playwright E2E incl. the drag-to-fix label reviewer, suspect-window scrubber and RL pause desk), `cargo clippy -D warnings` clean, `cargo deny` clean (bans/sources/licenses/advisories), and CI passes **7/7 jobs** (lint, unit, integration w/ TimescaleDB, simulation, security, wasm, **web** incl. E2E).
+**Status:** Phase 1–6 library crates (ingestion → inference → RL → VLM → API → DB) plus Platform deliverables D1–D5 are on `main`. `cargo test --workspace` runs **443 tests** (hermetic, no hardware), plus **52 web vitest** tests and 8 Playwright E2E tests (drag-to-fix label reviewer, suspect-window scrubber, RL pause desk). CI covers lint, unit, integration w/ TimescaleDB, simulation, security, wasm and web.
 
-### .NET 10 ERP integration service
+### What is real today
 
-[`dotnet/`](dotnet/) contains **Fuel Integration Hub**, a production-grade .NET 10 service for fuel-site transaction ingestion, idempotent ERP delivery, and litre reconciliation. It is built around the C#/.NET, SQL, API integration, CI/CD quality gates, Azure, mentoring, and AI-assisted-development requirements of enterprise integration and automation roles.
+- **Vision detection is a mock.** `VisionDetector` is a trait; its only implementation is `ScriptedVisionDetector` (`crates/inference-engine/src/mock.rs`), which replays a fixed script of detections. No ONNX / RF-DETR / YOLO model is loaded anywhere, and `ort` is an optional, unused feature of `edge-core-rs`.
+- **No RTSP camera source yet.** `ingestion-cctv` has file and synthetic frame sources; the RTSP source is planned for the hardware phase.
+- **The server does not run the counting pipeline.** `shado-engine` (`cargo run -p api-server`) serves REST + WebSocket over an in-memory or Postgres repo, but nothing in the binary feeds count events into the live hub, so the dashboard's zone cards stay at 0 unless a test or fixture publishes events.
+- **Nightly fine-tuning is a contract, not a trainer.** `vlm-orchestrator/src/nightly.rs` samples the dataset and defines the report; the trainer itself is not in this repo.
+- **The VLM client** (`vlm-orchestrator/src/provider.rs`) needs a provider API key and is exercised in tests with stubs only.
+- **Built and tested for real:** ByteTrack-style tracker, CCTV/CSI fusion and aligner, the clamped RL bandit, Wi-Fi CSI DSP, compliance guard, monitoring contracts, the axum API and the Next.js dashboard.
+
+### Separate project in this repo: .NET 10 ERP integration service
+
+*Unrelated to Shado; it shares no code with the Rust workspace or the dashboard.* [`dotnet/`](dotnet/) contains **Fuel Integration Hub**, a .NET 10 service for fuel-site transaction ingestion, idempotent ERP delivery, and litre reconciliation. It is built around the C#/.NET, SQL, API integration, CI/CD quality gates, Azure, mentoring, and AI-assisted-development requirements of enterprise integration and automation roles.
 
 - **31 tests green** (16 domain, 15 API integration) with `dotnet build` warnings-as-errors and a `dotnet format` CI gate.
 - **HTTP edge:** ASP.NET Core Minimal APIs, API-key authentication, HMAC-SHA256 webhook verification over raw bodies, RFC 9457 Problem Details.
@@ -18,7 +27,7 @@ On top of that product, Shado ships the **Universal Multimodal Spatial Intellige
 - **Integration:** transactional outbox, exponential backoff, dead-letter requeue, at-least-once delivery with a stable ERP idempotency key.
 - **Automation:** end-to-end signed API smoke harness, deterministic integration tests, CI coverage, vulnerability audit, and a documented automation strategy.
 - **Delivery:** GitHub Actions (`dotnet-ci.yml`), Dockerfile, Azure Container Apps + Azure Files + Log Analytics Bicep, Dependabot.
-- **Benchmark:** 4,778 tx/s ingest, 316,884 rows/s reconciliation, 10.72 ms paged query on a 50,000-transaction SQLite dataset.
+- **Benchmark (author's local run of `dotnet/bench`, not run in CI):** 4,778 tx/s ingest, 316,884 rows/s reconciliation, 10.72 ms paged query on a 50,000-transaction SQLite dataset.
 - **Leadership:** ADRs, engineering standards, automation strategy, runbook, PR checklist, `AGENTS.md`, Copilot instructions, and an AI-assisted development adoption plan.
 
 ---
@@ -28,8 +37,8 @@ On top of that product, Shado ships the **Universal Multimodal Spatial Intellige
 | Phase | Name | Summary |
 |-------|------|---------|
 | 1 | **Morning Boot & Calibration** | Detects lights-on (frame luminance trigger) + Wi-Fi CSI stabilization → captures reference snapshots → VLM layout diffing vs. yesterday's golden baseline → fires webhook calls to ERP/MES/alerting → recalibrates virtual counting lines (ROIs). |
-| 2 | **Intraday Multimodal Counting** | ONNX detector (RF-DETR / YOLO26) → ByteTrack persistent IDs → virtual line-crossing counts. Wi-Fi CSI cross-verifies during occlusion, glare, steam, dust. Fused `PackageCountEvent` with confidence + uncertainty flags. |
-| 3 | **EOD Human Feedback & RL Loop** | Visual business report (hourly throughput, bottleneck heatmaps, low-confidence windows). Operator corrections drive RL rewards → thresholds/fusion weights adjust within guardrail bounds → suspect frames go to the VLM for auto-labeling → nightly LoRA/ONNX fine-tune → hot-swap at next boot. |
+| 2 | **Intraday Multimodal Counting** | Detector seam (`VisionDetector`; target RF-DETR / YOLO26 via ONNX, **not implemented: mock detector only**) → ByteTrack persistent IDs → virtual line-crossing counts. Wi-Fi CSI cross-verifies during occlusion, glare, steam, dust. Fused `PackageCountEvent` with confidence + uncertainty flags. |
+| 3 | **EOD Human Feedback & RL Loop** | Visual business report (hourly throughput, bottleneck heatmaps, low-confidence windows). Operator corrections drive RL rewards → thresholds/fusion weights adjust within guardrail bounds → suspect frames go to the VLM for auto-labeling → nightly LoRA/ONNX fine-tune → hot-swap at next boot (planned: only dataset sampling and the report contract exist; no trainer in this repo). |
 | 4 | **Antifake audit battery** | Every sensor node runs the 7-control self-audit battery (output-prior bias, constant-input, subcarrier-shuffle, nearest-neighbor leak, temporal-only shortcut, 30 s empty-room baseline, door-swing negative control) through the `DiagnosableNode` trait; collapsed detectors are reported, never trusted. |
 
 ## 2. How It Works — the plumbing in one picture
@@ -37,13 +46,13 @@ On top of that product, Shado ships the **Universal Multimodal Spatial Intellige
 ```mermaid
 flowchart TB
     subgraph SITES["1 · Sensor layer — any venue: CCTV + Wi-Fi"]
-        CAM["RTSP CCTV cameras"]
+        CAM["CCTV cameras<br/>(RTSP source not built yet)"]
         ESP["ESP32-S3/C5/C6<br/>CSI nodes (no_std)"]
     end
 
     subgraph EDGE["2 · Edge box (Jetson / mini-PC) — counting is 100% local"]
         SYN["EdgeStamp sync<br/>100 ms window"]
-        TRK["ONNX detector<br/>+ ByteTrack"]
+        TRK["detector seam (mock only)<br/>+ ByteTrack"]
         FUS["multimodal fusion<br/>+ occlusion carry"]
         RL["contextual bandit<br/>(rl-controller)"]
     end
@@ -129,9 +138,9 @@ factory-monitor/
 │   └── 17-universal-spatial-platform.md  # layer charter + deliverable order (D1–D5)
 ├── crates/                          # Rust workspace (13 crates, edition 2024)
 │   ├── common-types/                # shared contracts: ids, events, feedback, bounds, traits
-│   ├── ingestion-cctv/              # RTSP decode, luminance trigger, ring buffer
+│   ├── ingestion-cctv/              # file + synthetic frame sources (no RTSP yet), luminance trigger, ring buffer
 │   ├── ingestion-wifi/              # CSI parser, phase unwrap, FFT features
-│   ├── inference-engine/            # ort sessions, detectors, ByteTrack, fusion
+│   ├── inference-engine/            # scripted mock detector (no model), ByteTrack, fusion
 │   ├── rl-controller/               # contextual bandit policy, reward calc, guardrails
 │   ├── vlm-orchestrator/            # VLM client: scene diff, root-cause, auto-label
 │   ├── api-server/                  # axum REST + WebSocket, webhooks, TimescaleDB persistence
@@ -162,12 +171,12 @@ Same sensing stack, any vertical. `monitoring-contract` holds the typed rule sch
 ## 6. Quickstart
 
 ```bash
-cargo test --workspace          # 431 tests, fully hermetic (no hardware, no docker)
+cargo test --workspace          # 443 tests, fully hermetic (no hardware, no docker)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo deny check                # licenses + advisories + bans + sources
 
-cargo run -p api-server         # axum on 0.0.0.0:8080; falls back to an
+cargo run -p api-server         # axum on 127.0.0.1:8080; falls back to an
                                 # in-memory repo when DATABASE_URL is unset
 rustup target add wasm32-unknown-unknown
 cargo check --target wasm32-unknown-unknown -p spatial-studio-ui   # shell compile gate
@@ -177,7 +186,7 @@ Config (`crates/api-server/src/config.rs`), priority CLI > env > defaults:
 
 | Env | Effect |
 |-----|-------|
-| `SHADO_BIND` | socket address, default `0.0.0.0:8080` |
+| `SHADO_BIND` | socket address, default `127.0.0.1:8080` (set `0.0.0.0:8080` in a container) |
 | `DATABASE_URL` | Postgres/TimescaleDB; unset → in-memory repo |
 | `SHADO_API_KEY` | ≥16 bytes; enables auth on mutating routes + snapshot exports |
 | `WEBHOOK_SECRET` | ≥16 bytes; outbound HMAC-SHA256 signing (`docs/13 §7`) |
@@ -200,7 +209,7 @@ Config (`crates/api-server/src/config.rs`), priority CLI > env > defaults:
 | Job | What it runs |
 |-----|--------------|
 | lint | fmt check + clippy `-D warnings` |
-| unit | `cargo test --workspace` (430 tests, hermetic) |
+| unit | `cargo test --workspace` (hermetic) |
 | integration | `--features itest` against a real Postgres/TimescaleDB service |
 | simulation | oneshot HTTP round-trips through the real router |
 | security | full `cargo deny` suite + gitleaks |
@@ -227,7 +236,7 @@ Plus, in `--features itest` land, the acceptance suites: **`rl_ml_pipeline`** (R
 
 - Rust 2024 edition, pinned stable toolchain (`rust-toolchain.toml`)
 - Wi-Fi sensing: **ESP32-S3 / C5 / C6** running the `esp-csi-node` firmware components (xtensa / riscv32 target-gated), or Intel **AX210/5300** NICs on mini-PCs
-- Edge GPU: NVIDIA NVDEC (GStreamer) + TensorRT/CUDA execution providers for `ort`
+- Edge GPU (planned, not wired yet): NVIDIA NVDEC (GStreamer) + TensorRT/CUDA execution providers for `ort`
 
 ## 12. Quick Doc Navigation
 
