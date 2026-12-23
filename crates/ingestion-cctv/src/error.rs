@@ -12,6 +12,15 @@ pub enum CctvError {
     EmptySource(String),
     #[error("camera '{0}' is configured twice in the camera set")]
     DuplicateCamera(String),
+    /// Never holds the address itself: it may contain a password.
+    #[error("this video source can't be used: {0}")]
+    UnsupportedSource(String),
+    #[error("the program '{0}' was not found. Install ffmpeg first.")]
+    FfmpegMissing(PathBuf),
+    #[error("camera '{camera}' sent no picture for {seconds} seconds")]
+    CameraStalled { camera: String, seconds: u64 },
+    #[error("camera '{camera}' stopped: {reason}")]
+    CameraLost { camera: String, reason: String },
 }
 
 impl From<image::ImageError> for CctvError {

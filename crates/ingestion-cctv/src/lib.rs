@@ -1,11 +1,13 @@
 //! Shado CCTV ingestion (docs/04).
 //!
 //! Fixture-first build: the `SourceAdapter` trait lets CI run the whole
-//! pipeline on file-backed and synthetic sources with zero GPU/native deps;
-//! the GStreamer/NVDEC production source lands behind a later `gst` feature
-//! when the hardware phase (docs/15 §2 Phase 8) wires the same trait in.
+//! pipeline on file-backed and synthetic sources with zero GPU/native deps.
+//! Real cameras come in through [`FfmpegSource`], which runs the system's
+//! `ffmpeg`; a GStreamer/NVDEC source for many cameras per box is planned
+//! behind the same trait (docs/15 §2 Phase 8).
 
 pub mod error;
+pub mod ffmpeg;
 pub mod filesrc;
 pub mod ingestor;
 pub mod luma;
@@ -17,6 +19,7 @@ pub mod trigger;
 pub mod watchdog;
 
 pub use error::CctvError;
+pub use ffmpeg::{FfmpegOptions, FfmpegSource, VideoInput};
 pub use filesrc::{FileFrameSource, fixture_start};
 pub use ingestor::{
     CameraPipeline, CameraSet, IngestEvent, SYSTEM_QUORUM_CAMERA, SpawnedPipelines, SpawnerLimits,
