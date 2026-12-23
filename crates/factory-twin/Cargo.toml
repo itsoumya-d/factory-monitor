@@ -1,0 +1,25 @@
+[package]
+name = "factory-twin"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+rust-version.workspace = true
+description = "One site from scan to simulated robot programs, for the app, the browser and Claude"
+
+[[bin]]
+name = "shado-twin"
+path = "src/main.rs"
+
+[dependencies]
+site-scan = { path = "../site-scan", version = "0.1.0" }
+robot-planner = { path = "../robot-planner", version = "0.1.0" }
+robot-programs = { path = "../robot-programs", version = "0.1.0" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

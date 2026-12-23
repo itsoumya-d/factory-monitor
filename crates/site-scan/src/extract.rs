@@ -124,22 +124,33 @@ impl Seen {
     }
 }
 
+/// Browsers give this code one thread only.
+#[cfg(target_family = "wasm")]
+fn fit_all(views: &[DepthView]) -> Vec<Surface> {
+    views.iter().map(surface::fit).collect()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn fit_all(views: &[DepthView]) -> Vec<Surface> {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let share = views.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = views
+            .chunks(share)
+            .map(|part| scope.spawn(|| part.iter().map(surface::fit).collect::<Vec<_>>()))
+            .collect();
+        jobs.into_iter()
+            .flat_map(|job| match job.join() {
+                Ok(done) => done,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    })
+}
+
 impl Rig {
     fn new(views: &[DepthView]) -> Self {
-        let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        let share = views.len().div_ceil(threads).max(1);
-        let surfaces = std::thread::scope(|scope| {
-            let jobs: Vec<_> = views
-                .chunks(share)
-                .map(|part| scope.spawn(|| part.iter().map(surface::fit).collect::<Vec<_>>()))
-                .collect();
-            jobs.into_iter()
-                .flat_map(|job| match job.join() {
-                    Ok(done) => done,
-                    Err(panic) => std::panic::resume_unwind(panic),
-                })
-                .collect()
-        });
+        let surfaces = fit_all(views);
         let mut rig = Self {
             surfaces,
             views: views.iter().map(|v| (v.intrinsics, v.pose)).collect(),

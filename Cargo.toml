@@ -18,6 +18,8 @@ members = [
     "crates/robot-planner",
     "crates/robot-programs",
     "crates/floor-watch",
+    "crates/factory-twin",
+    "crates/twin-wasm",
 ]
 
 [workspace.package]
@@ -80,4 +82,6 @@ opt-level = 2
 [profile.dev.package.robot-planner]
 opt-level = 2
 [profile.dev.package.robot-programs]
+opt-level = 2
+[profile.dev.package.factory-twin]
 opt-level = 2

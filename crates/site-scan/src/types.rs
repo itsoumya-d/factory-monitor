@@ -106,9 +106,9 @@ pub enum Cell {
     Occupied,
 }
 
-/// Floor grid, row-major from the low corner: index = `iy * nx + ix`.
+/// Floor grid, row-major from the low corner: index = `iy * nx + ix`. Stored as
+/// runs of equal cells, with tops rounded to a centimetre.
 #[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FloorGrid {
     pub cell_m: f64,
     pub origin: [f64; 2],

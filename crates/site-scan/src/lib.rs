@@ -21,6 +21,8 @@ pub mod marks;
 pub mod math;
 pub mod measure;
 pub mod metrology;
+#[cfg(feature = "serde")]
+mod packed;
 pub mod scene;
 pub mod session;
 mod surface;

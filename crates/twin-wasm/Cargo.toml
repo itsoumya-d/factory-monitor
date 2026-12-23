@@ -1,0 +1,20 @@
+[package]
+name = "twin-wasm"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+rust-version.workspace = true
+description = "The factory twin in a browser, so the demo runs the real checks without a server"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+factory-twin = { path = "../factory-twin", version = "0.1.0" }
+serde_json.workspace = true
+wasm-bindgen = "0.2"
+
+# `unsafe_code` is not forbidden here: the wasm-bindgen macro writes the unsafe glue.
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
