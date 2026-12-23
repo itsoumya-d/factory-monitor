@@ -11,37 +11,49 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use robot_planner::cell::foot;
-use robot_planner::chargers::gate;
+use robot_planner::chargers::{bay, way_in};
 use robot_planner::physics::{
-    BRAKE_DECEL, CRR, DRIVE_ACCEL, DRIVE_EFFICIENCY, MOBILE_AUX_W, SLOW_ZONE_M_S, rolling_force_n,
-    speed_for_field_m_s,
+    BRAKE_DECEL, CRR, DRIVE_ACCEL, DRIVE_EFFICIENCY, MOBILE_AUX_W, SHARED_SPEED_M_S, SLOW_ZONE_M_S,
+    SPEED_SHARE, rolling_force_n, speed_for_field_m_s,
 };
 use robot_planner::types::{Job, JobKind};
 use site_scan::types::{Cell, Obb, StationKind};
 
 use crate::arms::{ArmRun, Pallet};
-use crate::context::{Dock, Mobile, P2, SHARP_RAD, Stop, World, bend, dist, samples, stops};
+use crate::context::{Dock, Mobile, P2, Stop, World, dist, samples, stops, wrap};
 use crate::drive::{Drive, Motion, Pose, chain_distance, distance_to, footprint, overlap, turn};
 use crate::people::{Crowd, PERSON_RADIUS_M};
 use crate::types::{Finding, Plan, Severity, SimReport, Step, TrackFrame};
+use report::minutes;
+use traffic::{LOOK_AGAIN, length};
 
 /// Time step, seconds.
 const DT: f64 = 0.05;
-/// Space between a charger and the nose of a robot that docks, metres.
-const CHARGER_GAP_M: f64 = 0.15;
 /// Steps between two recorded frames: 5 a second.
 const FRAME_STEPS: u64 = 4;
-/// Extra width on each side in which a robot looks for people, metres.
+/// Extra width on each side of the lane ahead that belongs to the field in front,
+/// metres.
 const LOOK_ASIDE_M: f64 = 0.1;
+/// Nobody may be this close to the sides of a driving robot, or all round one that
+/// is about to set off, metres. The side fields of a MiR600 are 350 mm while it
+/// drives (user guide 2.0). They shrink to 250 mm once it stands, which only
+/// matters for how close people may walk past it.
+const SIDE_FIELD_M: f64 = 0.35;
 /// A robot sets off again when nobody has been in its way for this long.
 const CALM_S: f64 = 1.0;
 /// Room between two robots beyond the circles they sweep, metres.
 const ROBOT_GAP_M: f64 = 0.1;
-/// Below this a waiting robot queues for a charger that is in use.
+/// A robot that has wanted to charge for this long, seconds, or has less than this
+/// left, asks the others for the way there and queues.
+const CHARGE_SOON_S: f64 = 600.0;
 const NEARLY_FLAT: f64 = 0.12;
 /// About one trip with loading, seconds. A robot that does several jobs turns to
 /// a pallet that will be full within this time, and does not leave it for others.
 const ONE_TRIP_S: f64 = 150.0;
+/// Time to pull in to a charger, or out of it, with turning, seconds.
+const PULL_IN_S: f64 = 20.0;
+/// Least time on a charger that is worth the way there, seconds.
+const WORTH_CHARGING_S: f64 = 60.0;
 
 /// Somebody takes a full pallet away after this long when no plan covers that
 /// job, seconds. An assumption.
@@ -340,6 +352,14 @@ struct Rover {
     aside: Option<P2>,
     /// Robot it makes way for.
     yields_to: Option<usize>,
+    /// Robot that is in its way while it asks.
+    waits_for: Option<usize>,
+    /// When it began to wait for that one.
+    waits_since_s: f64,
+    /// Longest time that people, and that another robot, kept it standing.
+    held: Hold,
+    longest_hold: Option<Hold>,
+    longest_block: Option<Hold>,
     battery: Option<Battery>,
     state: RobotState,
     calm_s: f64,
@@ -349,7 +369,13 @@ struct Rover {
     /// Time steps since it last moved.
     still: u32,
     last_speed: f64,
-    busy_s: f64,
+    /// Seconds spent in each [`RobotState`].
+    spent_s: [f64; 7],
+    /// Energy taken out of the battery, and time since it first wanted to charge.
+    used_wh: f64,
+    wants_charge_s: f64,
+    lowest_battery: f64,
+    charge_visits: u32,
     touching: Vec<Touch>,
 }
 
@@ -357,6 +383,26 @@ struct Rover {
 struct Battery {
     full_wh: f64,
     level: f64,
+}
+
+/// A stretch of time that a robot stood where it did not want to.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    why: RobotState,
+    seconds: f64,
+    at: P2,
+    t: f64,
+    /// Robot that was in the way.
+    by: Option<usize>,
+}
+
+/// Somebody close to a robot.
+#[derive(Debug, Clone, Copy)]
+struct Near {
+    gap_m: f64,
+    robot: usize,
+    at: P2,
+    t: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -380,12 +426,13 @@ struct Sim<'a> {
     /// Open floor every half metre, where a robot can step aside.
     spots: Vec<P2>,
     ways: BTreeMap<(usize, [i64; 4]), Option<Vec<P2>>>,
+    /// The same for the last metres into a charger.
+    ways_in: BTreeMap<(usize, usize), Option<Vec<P2>>>,
     collisions: u32,
     first_collision: Option<String>,
     stops: u32,
-    closest_m: Option<f64>,
-    charge_visits: u32,
-    lowest_battery: Option<f64>,
+    /// Closest anybody came to a robot that moved, and to one that stood.
+    closest: [Option<Near>; 2],
     findings: Vec<Finding>,
 }
 
@@ -435,12 +482,11 @@ impl<'a> Sim<'a> {
             crowd_at: Vec::new(),
             spots: open_floor(world, 0.5),
             ways: BTreeMap::new(),
+            ways_in: BTreeMap::new(),
             collisions: 0,
             first_collision: None,
             stops: 0,
-            closest_m: None,
-            charge_visits: 0,
-            lowest_battery: None,
+            closest: [None; 2],
             findings: Vec::new(),
         };
         sim.add_rovers();
@@ -502,6 +548,17 @@ impl<'a> Sim<'a> {
                     has_claim: false,
                     aside,
                     yields_to: None,
+                    waits_for: None,
+                    waits_since_s: 0.0,
+                    held: Hold {
+                        why: RobotState::Idle,
+                        seconds: 0.0,
+                        at: [0.0; 2],
+                        t: 0.0,
+                        by: None,
+                    },
+                    longest_hold: None,
+                    longest_block: None,
                     battery,
                     state: RobotState::Idle,
                     calm_s: CALM_S,
@@ -509,7 +566,11 @@ impl<'a> Sim<'a> {
                     moved: false,
                     still: 0,
                     last_speed: 0.0,
-                    busy_s: 0.0,
+                    spent_s: [0.0; 7],
+                    used_wh: 0.0,
+                    wants_charge_s: 0.0,
+                    lowest_battery: 1.0,
+                    charge_visits: 0,
                     touching: Vec::new(),
                 });
             }
@@ -535,9 +596,10 @@ impl<'a> Sim<'a> {
                 (e.plan.robot_id.clone(), e.unit.size_m)
             };
             for site in &self.world.proposal.chargers {
-                if site.serves.contains(&id) {
-                    lanes.push(vec![gate(site, size), site.position]);
-                    ends.push(gate(site, size));
+                let way = way_in(&self.world.map, site, size);
+                if let Some(way) = way.filter(|_| site.serves.contains(&id)) {
+                    ends.push(way[0]);
+                    lanes.push(way);
                 }
             }
             for (i, from) in ends.iter().enumerate() {
@@ -563,7 +625,7 @@ impl<'a> Sim<'a> {
         let mut spots = open_floor(self.world, 0.5);
         spots.retain(|p| {
             self.world.map.clearance_at(*p) > room + 0.05
-                && self.crowd.leaves_free(*p, room)
+                && self.may_wait_at(*p, room)
                 && taken.iter().all(|t| dist(*p, *t) > room + widest)
                 && lanes
                     .iter()
@@ -576,6 +638,12 @@ impl<'a> Sim<'a> {
                 taken.iter().all(past)
             })
         })
+    }
+
+    /// Whether a robot that stands here is in the way of nobody at work, and of
+    /// nobody who comes through a door.
+    fn may_wait_at(&self, p: P2, radius_m: f64) -> bool {
+        self.crowd.leaves_free(p, radius_m) && self.world.keeps_doors_free(p, radius_m)
     }
 
     /// The lane end of a station where no robot stands yet.
@@ -651,14 +719,15 @@ impl<'a> Sim<'a> {
             self.use_battery(r);
         }
         self.look_for_contact();
-        let robots: Vec<(Obb, P2)> = self
+        let robots: Vec<(Obb, Option<P2>)> = self
             .rovers
             .iter()
             .map(|r| {
                 let (s, c) = r.pose.yaw.sin_cos();
                 let back = matches!(r.doing, Doing::BackOut { .. });
                 let v = if back { -r.pose.speed } else { r.pose.speed };
-                (footprint(&r.pose, self.size(r)), [v * c, v * s])
+                let moves = r.moved.then_some([v * c, v * s]);
+                (footprint(&r.pose, self.size(r)), moves)
             })
             .collect();
         self.crowd.step(DT, &self.world.map, &robots);
@@ -715,11 +784,56 @@ impl<'a> Sim<'a> {
                 let pallet = matches!(self.errands[e].feed, Feed::Pallet(_));
                 let soon = self.ready_in(e);
                 let first = pallet && soon < ONE_TRIP_S;
-                (if first { soon - 1e6 } else { soon }, e)
+                // Two robots cannot load at one place at the same time, so any other
+                // job goes before one where another robot still does.
+                let queue = if self.is_loading(e, r) { 1e6 } else { 0.0 };
+                (if first { soon - 1e6 } else { soon } + queue, e)
             })
             .filter(|(s, _)| s.is_finite())
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, e)| e)
+    }
+
+    /// Seconds until an arm needs this robot for a full pallet, and the errand.
+    fn pallet_in(&self, r: usize) -> Option<(f64, usize)> {
+        let from_arm = |e: &&usize| matches!(self.errands[**e].feed, Feed::Pallet(_));
+        let mine = self.rovers[r].errands.iter().filter(from_arm);
+        mine.filter(|e| self.is_wanted(**e, r))
+            .map(|e| (self.ready_in(*e), *e))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
+    /// Seconds from a charger to the start of an errand.
+    fn back_in(&mut self, r: usize, charger: usize, errand: usize) -> f64 {
+        let fitted = self.rovers[r].fitted;
+        let from = self.charger_way(fitted, charger).map(|way| way[0]);
+        let pick_up = self.errands[errand].stops.iter().flatten().next();
+        let to = pick_up.map(|(dock, _)| dock.lane);
+        let way = from.zip(to).and_then(|(a, b)| self.way(fitted, a, b));
+        PULL_IN_S + way.map_or(0.0, |way| drive_s(&way))
+    }
+
+    /// Whether a robot on the charger should go: it is full enough, or an arm needs
+    /// it and it has as much as when it began to look for a charger.
+    fn has_charged(&mut self, r: usize, charger: usize) -> bool {
+        let Some(b) = self.rovers[r].battery else {
+            return true;
+        };
+        let plan = self.errands[self.rovers[r].fitted].plan;
+        if b.level >= plan.charge_until.unwrap_or(1.0).min(1.0) {
+            return true;
+        }
+        if b.level < plan.charge_below.unwrap_or(1.0) {
+            return false;
+        }
+        let next = self.pallet_in(r);
+        next.is_some_and(|(left_s, e)| left_s < self.back_in(r, charger, e))
+    }
+
+    /// Whether another robot is at the start of an errand, or on the way there.
+    fn is_loading(&self, errand: usize, r: usize) -> bool {
+        let mut others = self.rovers.iter().enumerate().filter(|(i, _)| *i != r);
+        others.any(|(_, o)| !o.loaded && o.task.is_some_and(|t| t.0 == errand))
     }
 
     /// Whether one more robot is of use on an errand: a load waits that nobody
@@ -759,11 +873,26 @@ impl<'a> Sim<'a> {
             (Doing::Pause { .. } | Doing::Listen { .. }, _) => RobotState::Waiting,
             (Doing::Next, _) => RobotState::Idle,
         };
-        if matches!(
-            rover.state,
-            RobotState::Driving | RobotState::Loading | RobotState::StoppedForPerson
-        ) {
-            rover.busy_s += DT;
+        rover.spent_s[rover.state as usize] += DT;
+        let before = if rover.held.why == rover.state {
+            rover.held.seconds
+        } else {
+            0.0
+        };
+        rover.held = Hold {
+            why: rover.state,
+            seconds: before + DT,
+            at: rover.pose.at,
+            t: self.t,
+            by: rover.waits_for,
+        };
+        let longest = match rover.state {
+            RobotState::StoppedForPerson => &mut rover.longest_hold,
+            RobotState::Blocked => &mut rover.longest_block,
+            _ => return,
+        };
+        if longest.is_none_or(|h| rover.held.seconds > h.seconds) {
+            *longest = Some(rover.held);
         }
     }
 
@@ -805,8 +934,8 @@ impl<'a> Sim<'a> {
                 left_s,
                 real,
             } => {
-                let done = match (task, self.rovers[r].battery) {
-                    (Task::Charge(_), Some(b)) => b.level >= self.charge_until(r),
+                let done = match task {
+                    Task::Charge(c) => self.has_charged(r, c),
                     _ => left_s <= 0.0,
                 };
                 if !done {
@@ -874,7 +1003,7 @@ impl<'a> Sim<'a> {
         }
         let Some((errand, pc)) = self.rovers[r].task else {
             let Some(e) = self.choose(r) else {
-                return false;
+                return self.leave_the_door(r);
             };
             let rover = &mut self.rovers[r];
             (rover.task, rover.fitted) = (Some((e, 0)), e);
@@ -950,6 +1079,27 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// A robot with nothing to do does not stand in a door. `false` when it can
+    /// stay where it is.
+    fn leave_the_door(&mut self, r: usize) -> bool {
+        let rover = &self.rovers[r];
+        let (at, fitted, aside) = (rover.pose.at, rover.fitted, rover.aside);
+        let room = self.errands[fitted].unit.sweep_m() + ROBOT_GAP_M;
+        if self.world.keeps_doors_free(at, room) || rover.still % LOOK_AGAIN != 0 {
+            return false;
+        }
+        let spots = self.spots_near(r).into_iter().take(4);
+        let free = |sim: &Self, way: &[P2]| sim.blocker(r, &sim.floor(r, way, None)).is_none();
+        for to in aside.into_iter().chain(spots) {
+            if let Some(way) = self.way(fitted, at, to).filter(|w| free(self, w)) {
+                let goal = Goal::Aside;
+                self.rovers[r].doing = Doing::Ask { goal, way };
+                return true;
+            }
+        }
+        false
+    }
+
     /// `way` leads from where the robot stands to where it stops.
     fn pull_in(&mut self, r: usize, task: Task, way: Vec<P2>) {
         self.rovers[r].doing = Doing::PullIn {
@@ -989,7 +1139,8 @@ impl<'a> Sim<'a> {
             }
             (Task::Unload(s), _) => (s, self.rovers[r].loaded),
             (Task::Charge(_), _) => {
-                self.charge_visits += 1;
+                self.rovers[r].charge_visits += 1;
+                self.rovers[r].wants_charge_s = 0.0;
                 (0.0, true)
             }
             (Task::Load(s), None) => (s, false),
@@ -1080,9 +1231,14 @@ impl<'a> Sim<'a> {
         false
     }
 
-    fn charge_until(&self, r: usize) -> f64 {
-        let plan = self.errands[self.rovers[r].fitted].plan;
-        plan.charge_until.unwrap_or(1.0).min(1.0)
+    /// Way into a charger, worked out once.
+    fn charger_way(&mut self, errand: usize, charger: usize) -> Option<Vec<P2>> {
+        let (world, size) = (self.world, self.errands[errand].unit.size_m);
+        let site = &world.proposal.chargers[charger];
+        let known = self.ways_in.entry((errand, charger));
+        known
+            .or_insert_with(|| way_in(&world.map, site, size))
+            .clone()
     }
 
     /// Sends a robot with a low battery to a charger. `false` when it can go on.
@@ -1097,34 +1253,47 @@ impl<'a> Sim<'a> {
             return false;
         }
         let at = rover.pose.at;
+        let queues = b.level < NEARLY_FLAT || rover.wants_charge_s > CHARGE_SOON_S;
+        // An arm that waits for this robot stops a whole line. While the battery can
+        // wait, it is charged between two pallets.
+        let next = self.pallet_in(r).filter(|_| b.level > below - 0.1);
         let size = self.errands[fitted].unit.size_m;
         let chargers = &self.world.proposal.chargers;
         let mine: Vec<usize> = (0..chargers.len())
             .filter(|c| chargers[*c].serves.contains(&plan.robot_id))
             .collect();
-        let mut queue = None;
+        let (mut queue, mut has_way) = (None, false);
         for c in &mine {
-            let to = self.way_in(*c, &self.errands[fitted].unit)[0];
-            let Some(way) = self.way(fitted, at, to) else {
+            let site = &self.world.proposal.chargers[*c];
+            let into = self.charger_way(fitted, *c);
+            let Some(way) = into.and_then(|into| self.way(fitted, at, into[0])) else {
                 continue;
             };
-            let floor = self.floor(r, &way, Some(self.bay(*c, size)));
+            has_way = true;
+            if let Some((left_s, e)) = next {
+                let there_s = drive_s(&way) + PULL_IN_S + WORTH_CHARGING_S;
+                if left_s < there_s + self.back_in(r, *c, e) {
+                    continue;
+                }
+            }
+            let floor = self.floor(r, &way, Some(bay(site, size)));
             if self.blocker(r, &floor).is_none() {
                 queue = Some((*c, way));
                 break;
             }
-            if b.level < NEARLY_FLAT {
+            if queues {
                 queue = queue.or(Some((*c, way)));
             }
         }
         let Some((c, way)) = queue else {
-            if !mine.is_empty() && b.level < below - 0.1 {
+            if !has_way && !mine.is_empty() && b.level < below - 0.1 {
                 self.report_once(
                     Severity::Error,
                     "cannot_charge",
                     format!(
-                        "{} cannot get to a charging station when its battery is low. The way is too narrow, or the station is always taken.",
-                        self.errands[fitted].unit.name
+                        "{} stands {} and has no way wide enough from there to its charging station.",
+                        self.name(r),
+                        self.place(at)
                     ),
                 );
             }
@@ -1139,46 +1308,6 @@ impl<'a> Sim<'a> {
         true
     }
 
-    /// Middle of a robot that stands at a charger with its nose to the wall.
-    fn bay(&self, charger: usize, size: [f64; 2]) -> P2 {
-        let site = &self.world.proposal.chargers[charger];
-        let (s, c) = site.yaw.sin_cos();
-        let off = size[0] / 2.0 + CHARGER_GAP_M;
-        [site.position[0] - c * off, site.position[1] - s * off]
-    }
-
-    /// Where a robot turns before it pulls in to a charger, and the way in from
-    /// there. Straight in front if there is room to turn, or else a little to the
-    /// side, away from a wall beside the charger.
-    fn way_in(&self, charger: usize, unit: &Mobile) -> Vec<P2> {
-        let site = &self.world.proposal.chargers[charger];
-        let (s, c) = site.yaw.sin_cos();
-        let bay = self.bay(charger, unit.size_m);
-        let front = gate(site, unit.size_m);
-        let [long, wide] = unit.size_m;
-        let turning = long.hypot(wide) / 2.0 + 0.05;
-        let map = &self.world.map;
-        for further in [0.0, 0.5, 1.0, 1.5] {
-            for aside in [0.0, 0.2, -0.2, 0.4, -0.4, 0.6, -0.6] {
-                let p = [
-                    front[0] - c * further - s * aside,
-                    front[1] - s * further + c * aside,
-                ];
-                // The last bit is straight, so the contacts meet squarely.
-                let square = [bay[0] - c * 0.3, bay[1] - s * 0.3];
-                let gentle = bend(p, square, bay) < SHARP_RAD;
-                if gentle && map.clearance_at(p) >= turning {
-                    return if aside == 0.0 {
-                        vec![p, bay]
-                    } else {
-                        vec![p, square, bay]
-                    };
-                }
-            }
-        }
-        vec![front, bay]
-    }
-
     fn arrive(&mut self, r: usize, goal: Goal) {
         match goal {
             Goal::Station => {
@@ -1190,8 +1319,9 @@ impl<'a> Sim<'a> {
                 self.step_done(r);
             }
             Goal::Charger(c) => {
-                let way = self.way_in(c, &self.errands[self.rovers[r].fitted].unit);
-                self.pull_in(r, Task::Charge(c), way);
+                if let Some(way) = self.charger_way(self.rovers[r].fitted, c) {
+                    self.pull_in(r, Task::Charge(c), way);
+                }
             }
             Goal::Aside | Goal::Onward => {}
         }
@@ -1207,46 +1337,29 @@ impl<'a> Sim<'a> {
         let cap = match motion {
             Motion::Arrived => return true,
             _ if blind => f64::INFINITY,
-            Motion::Turn { .. } => {
-                let sweep = size[0].hypot(size[1]) / 2.0 + LOOK_ASIDE_M + PERSON_RADIUS_M;
-                if self.crowd_at.iter().any(|p| dist(*p, pose.at) < sweep) {
+            Motion::Turn { to } => {
+                // The corners it moves through in the next half second.
+                let turn = wrap(to - pose.yaw).clamp(-0.3, 0.3);
+                let bodies: Vec<Obb> = [0.0, 0.5, 1.0]
+                    .map(|t| pose.yaw + t * turn)
+                    .map(|yaw| footprint(&Pose { yaw, ..pose }, size))
+                    .to_vec();
+                let mut people = self.crowd_at.iter();
+                if people.any(|p| in_side_field(&bodies, *p)) {
                     0.0
                 } else {
                     f64::INFINITY
                 }
             }
-            Motion::Roll { heading, bends, .. } => {
-                let (s, c) = heading.sin_cos();
-                let aside = size[1] / 2.0 + LOOK_ASIDE_M + PERSON_RADIUS_M;
-                let body = footprint(&pose, size);
-                self.crowd_at
-                    .iter()
-                    .filter_map(|p| {
-                        let d = [p[0] - pose.at[0], p[1] - pose.at[1]];
-                        let (ahead, side) = (d[0] * c + d[1] * s, d[1] * c - d[0] * s);
-                        if bends && distance_to(&body, *p) < LOOK_ASIDE_M + PERSON_RADIUS_M {
-                            // The tail of a long robot swings out in a bend.
-                            Some(0.0)
-                        } else if ahead > 0.0 && side.abs() < aside {
-                            let free = ahead - size[0] / 2.0 - PERSON_RADIUS_M;
-                            Some(speed_for_field_m_s(free))
-                        } else if ahead > 0.0 {
-                            // Beside the lane, but one step may bring them into it.
-                            let free = distance_to(&body, *p) - PERSON_RADIUS_M;
-                            Some(speed_for_field_m_s(free).max(SLOW_ZONE_M_S.value))
-                        } else {
-                            None
-                        }
-                    })
-                    .fold(f64::INFINITY, f64::min)
-            }
+            Motion::Roll { heading, .. } => self.look_ahead(&pose, size, heading, drive),
         };
         let rover = &mut self.rovers[r];
         if cap < 0.05 {
-            if rover.state != RobotState::StoppedForPerson {
-                rover.state = RobotState::StoppedForPerson;
+            // Waiting for somebody to pass before it sets off is no stop.
+            if rover.state != RobotState::StoppedForPerson && rover.still == 0 {
                 self.stops += 1;
             }
+            rover.state = RobotState::StoppedForPerson;
             rover.calm_s = 0.0;
         } else if rover.calm_s < CALM_S {
             rover.calm_s += DT;
@@ -1284,6 +1397,52 @@ impl<'a> Sim<'a> {
         false
     }
 
+    /// Fastest speed at which a rolling robot stops before anybody it could touch.
+    fn look_ahead(&self, pose: &Pose, size: [f64; 2], heading: f64, drive: &Drive) -> f64 {
+        let (s, c) = heading.sin_cos();
+        let aside = size[1] / 2.0 + LOOK_ASIDE_M + PERSON_RADIUS_M;
+        // The side field goes with the body: from where it is to where it would come
+        // to a stop. In a bend the nose of a long robot swings out on the way.
+        let to_stop = pose.speed * (pose.speed / (2.0 * BRAKE_DECEL.value) + DT) + 0.05;
+        let mut bodies = vec![footprint(pose, size)];
+        // Speed of the corner that moves fastest, for a metre a second of the wheels.
+        let mut corner = 1.0_f64;
+        for metres in [to_stop / 2.0, to_stop] {
+            let Some((at, yaw)) = drive.after(metres) else {
+                continue;
+            };
+            let turn = wrap(yaw - pose.yaw);
+            let bend = turn.abs() / metres;
+            corner = corner.max((1.0 + bend * size[1] / 2.0).hypot(bend * size[0] / 2.0));
+            bodies.extend([0.5, 1.0].map(|t| {
+                let yaw = pose.yaw + t * turn;
+                footprint(&Pose { at, yaw, ..*pose }, size)
+            }));
+        }
+        let mut cap = f64::INFINITY;
+        for p in &self.crowd_at {
+            let d = [p[0] - pose.at[0], p[1] - pose.at[1]];
+            let (ahead, side) = (d[0] * c + d[1] * s, d[1] * c - d[0] * s);
+            // It drives away from whoever is behind it, unless its tail swings out
+            // towards them in a bend. Before it sets off it looks all round.
+            let behind = ahead < -size[0] / 2.0 && pose.speed > 0.0;
+            if in_side_field(&bodies, *p) && (!behind || swings_out(&bodies, *p)) {
+                return 0.0;
+            }
+            if ahead <= 0.0 {
+                continue;
+            }
+            cap = cap.min(if side.abs() < aside {
+                speed_for_field_m_s(ahead - size[0] / 2.0 - PERSON_RADIUS_M)
+            } else {
+                // Beside the lane, but one step may bring them into it.
+                let gap = distance_to(&bodies[0], *p) - PERSON_RADIUS_M;
+                speed_for_field_m_s(gap).max(SLOW_ZONE_M_S.value) / corner
+            });
+        }
+        cap
+    }
+
     fn use_battery(&mut self, r: usize) {
         let rover = &mut self.rovers[r];
         let unit = &self.errands[rover.fitted].unit;
@@ -1312,19 +1471,19 @@ impl<'a> Sim<'a> {
             -drawn_w
         };
         rover.last_speed = rover.pose.speed;
+        rover.used_wh += drawn_w * DT / 3600.0;
         b.level = (b.level + net_w * DT / 3600.0 / b.full_wh).clamp(0.0, 1.0);
-        self.lowest_battery = Some(self.lowest_battery.unwrap_or(1.0).min(b.level));
+        rover.lowest_battery = rover.lowest_battery.min(b.level);
+        let below = self.errands[rover.fitted].plan.charge_below;
+        if below.is_some_and(|l| b.level <= l) && !charging {
+            rover.wants_charge_s += DT;
+        }
         if b.level <= 0.0 && !matches!(rover.doing, Doing::Flat) {
+            let message = self.why_flat(r);
+            self.add(Severity::Error, "battery_flat", message);
+            let rover = &mut self.rovers[r];
             rover.doing = Doing::Flat;
             rover.pose.speed = 0.0;
-            let (name, hours) = (self.name(r), self.t / 3600.0);
-            self.report_once(
-                Severity::Error,
-                "battery_flat",
-                format!(
-                    "The battery of {name} is empty after {hours:.1} hours, and the robot stands where it is. Set charge_below and charge_until, or charge earlier."
-                ),
-            );
         }
     }
 
@@ -1332,18 +1491,25 @@ impl<'a> Sim<'a> {
     fn look_for_contact(&mut self) {
         for r in 0..self.rovers.len() {
             let rover = &self.rovers[r];
-            if !rover.moved {
-                continue;
-            }
             let body = footprint(&rover.pose, self.size(rover));
             let mut now = Vec::new();
             for (i, p) in self.crowd_at.iter().enumerate() {
                 let gap = distance_to(&body, *p) - PERSON_RADIUS_M;
-                let least = self.closest_m.unwrap_or(f64::INFINITY);
-                self.closest_m = Some(least.min(gap.max(0.0)));
+                let closest = &mut self.closest[usize::from(!rover.moved)];
+                if closest.is_none_or(|n| gap < n.gap_m) {
+                    *closest = Some(Near {
+                        gap_m: gap.max(0.0),
+                        robot: r,
+                        at: rover.pose.at,
+                        t: self.t,
+                    });
+                }
                 if gap < 0.0 {
                     now.push(Touch::Person(i));
                 }
+            }
+            if !rover.moved {
+                continue;
             }
             for (i, o) in self.rovers.iter().enumerate() {
                 if i != r && overlap(&body, &footprint(&o.pose, self.size(o))) {
@@ -1364,11 +1530,11 @@ impl<'a> Sim<'a> {
                     Touch::Robot(o) => self.name(*o),
                     Touch::Thing => "a machine or a wall".to_string(),
                 };
-                let [x, y] = rover.pose.at;
                 self.first_collision = Some(format!(
-                    "The first time, {} touched {what} at x {x:.1} m, y {y:.1} m after {:.0} minutes.",
+                    "The first time, {} touched {what} {} after {}.",
                     self.name(r),
-                    self.t / 60.0
+                    self.place(rover.pose.at),
+                    minutes(self.t)
                 ));
             }
             self.collisions += new.len() as u32;
@@ -1398,6 +1564,17 @@ impl<'a> Sim<'a> {
     fn name(&self, r: usize) -> String {
         let rover = &self.rovers[r];
         format!("{} no. {}", self.errands[rover.fitted].unit.name, r + 1)
+    }
+
+    /// A point on the floor in words, with the nearest station.
+    fn place(&self, at: P2) -> String {
+        let [x, y] = at;
+        let stations = self.world.layout.layout().stations.iter();
+        let near = stations
+            .map(|s| (distance_to(&s.footprint, at), &s.label))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(String::new(), |(_, label)| format!(" near {label}"));
+        format!("at x {x:.1} m, y {y:.1} m{near}")
     }
 
     fn report_once(&mut self, severity: Severity, code: &str, message: String) {
@@ -1526,6 +1703,28 @@ impl<'a> Errand<'a> {
             _ => ["", ""],
         }
     }
+}
+
+/// Whether somebody is too close to the sides of a robot at one of these places.
+fn in_side_field(bodies: &[Obb], person: P2) -> bool {
+    let near = SIDE_FIELD_M + PERSON_RADIUS_M;
+    // Most people are far away, and the circle round the robot says so at once.
+    let close = |o: &&Obb| dist(o.center, person) < o.half[0].hypot(o.half[1]) + near;
+    let mut bodies = bodies.iter().filter(close);
+    bodies.any(|o| distance_to(o, person) < near)
+}
+
+/// Whether a robot comes closer to somebody on its way through these places, the
+/// first of which is where it is now.
+fn swings_out(bodies: &[Obb], person: P2) -> bool {
+    let mut gaps = bodies.iter().map(|o| distance_to(o, person));
+    let now = gaps.next().unwrap_or(f64::INFINITY);
+    gaps.any(|gap| gap < now - 0.005)
+}
+
+/// Seconds that a way takes at the average speed the planner reckons with.
+fn drive_s(way: &[P2]) -> f64 {
+    length(way) / (SPEED_SHARE.value * SHARED_SPEED_M_S.value)
 }
 
 /// Points of the free floor, `step` metres apart.

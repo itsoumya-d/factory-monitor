@@ -6,7 +6,9 @@ use site_scan::session::ConfirmedLayout;
 use site_scan::types::{Cell, Door, Obb, StationKind};
 
 use crate::physics::{ASSUMED, Constant};
-use crate::route::{Passage, RouteMap, WET_ZONE_M, dist, distance_to, lerp};
+use crate::route::{
+    Passage, RouteMap, SHARP_RAD, WET_ZONE_M, dist, distance_to, ends_of_lane, lerp,
+};
 use crate::types::ChargerSite;
 
 type P2 = [f64; 2];
@@ -46,6 +48,12 @@ pub const BETWEEN_CHARGERS_M: Constant = rule("Distance between two chargers", 0
 const DOOR_STRIP_M: f64 = 1.5;
 /// Gap kept behind the charger for its cables and air, metres.
 const OFF_WALL_M: f64 = 0.1;
+/// Space between a charger and the nose of a robot that docks, metres.
+const NOSE_GAP_M: f64 = 0.15;
+/// Room round a robot that turns in front of a charger, metres.
+const TURN_ROOM_M: f64 = 0.05;
+/// The last bit up to a charger is straight, so the contacts meet squarely, metres.
+const SQUARE_M: f64 = 0.3;
 
 pub const CHARGER_CONSTANTS: &[Constant] = &[
     CLEAR_FRONT_M,
@@ -68,6 +76,22 @@ pub struct ChargeNeed {
     pub chargers: u32,
     /// Lanes the robots drive in.
     pub lanes: Vec<Vec<P2>>,
+    /// What the robots need of a lane, the comfortable width first. Empty when
+    /// nobody knows it: then a way as wide as the robot has to do.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub passages: Vec<Passage>,
+    /// Lanes of other robots, and half the width that has to stay free there.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub other_lanes: Vec<(Vec<P2>, f64)>,
+}
+
+/// Chargers for a fleet, and why there are not more of them.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChargerPlan {
+    pub sites: Vec<ChargerSite>,
+    /// Set when fewer fit than asked for: what is missing, in plain words.
+    pub missing: Option<String>,
 }
 
 /// Floor a charger and a docked robot take up. The robot drives in nose first,
@@ -111,6 +135,59 @@ pub fn gate(site: &ChargerSite, robot_m: [f64; 2]) -> P2 {
     [site.position[0] - c * out, site.position[1] - s * out]
 }
 
+/// Middle of a robot that stands at a charger with its nose to the wall.
+pub fn bay(site: &ChargerSite, robot_m: [f64; 2]) -> P2 {
+    let (s, c) = site.yaw.sin_cos();
+    let off = robot_m[0] / 2.0 + NOSE_GAP_M;
+    [site.position[0] - c * off, site.position[1] - s * off]
+}
+
+/// Where a robot turns before it pulls in to a charger, and its way in from there.
+/// Straight in front if there is room to turn, or else a little to the side, away
+/// from a wall beside the charger. `None` when it has no room to turn anywhere
+/// near, or would touch something on the way in.
+pub fn way_in(map: &RouteMap, site: &ChargerSite, robot_m: [f64; 2]) -> Option<Vec<P2>> {
+    let (s, c) = site.yaw.sin_cos();
+    let bay = bay(site, robot_m);
+    let front = gate(site, robot_m);
+    let turning = robot_m[0].hypot(robot_m[1]) / 2.0 + TURN_ROOM_M;
+    let square = [bay[0] - c * SQUARE_M, bay[1] - s * SQUARE_M];
+    let heading = |a: P2, b: P2| (b[1] - a[1]).atan2(b[0] - a[0]);
+    let fits = |way: &[P2]| {
+        way.windows(2).all(|w| {
+            let n = (dist(w[0], w[1]) / 0.1).ceil().max(1.0) as usize;
+            (0..=n).all(|i| {
+                map.is_free(&Obb {
+                    center: lerp(w[0], w[1], i as f64 / n as f64),
+                    half: robot_m.map(|m| m / 2.0),
+                    yaw: heading(w[0], w[1]),
+                })
+            })
+        })
+    };
+    for further in [0.0, 0.5, 1.0, 1.5] {
+        for aside in [0.0, 0.2, -0.2, 0.4, -0.4, 0.6, -0.6] {
+            let p = [
+                front[0] - c * further - s * aside,
+                front[1] - s * further + c * aside,
+            ];
+            let bend = crate::kinematics::wrap(site.yaw - heading(p, square)).abs();
+            if bend >= SHARP_RAD || map.clearance_at(p) < turning {
+                continue;
+            }
+            let way = if aside == 0.0 {
+                vec![p, bay]
+            } else {
+                vec![p, square, bay]
+            };
+            if fits(&way) {
+                return Some(way);
+            }
+        }
+    }
+    None
+}
+
 /// Best charger spots, up to `need.chargers` of them. Fewer when the rules leave
 /// no more room.
 pub fn place_chargers(
@@ -120,21 +197,110 @@ pub fn place_chargers(
     first_id: usize,
     taken: &[ChargerSite],
 ) -> Vec<ChargerSite> {
+    plan_chargers(layout, map, need, first_id, taken).sites
+}
+
+/// How robots get from their lanes to a charger.
+struct Reach<'a> {
+    map: &'a RouteMap,
+    need: &'a ChargeNeed,
+    passages: Vec<Passage>,
+    /// Where the robots leave their stations.
+    ends: Vec<P2>,
+    /// Driving distance from the nearest of those, for each passage.
+    far_m: Vec<Vec<f32>>,
+}
+
+impl<'a> Reach<'a> {
+    fn new(map: &'a RouteMap, need: &'a ChargeNeed) -> Self {
+        let lanes = need.lanes.iter();
+        let ends: Vec<P2> = lanes.filter_map(|l| ends_of_lane(l)).flatten().collect();
+        let passages = if need.passages.is_empty() {
+            vec![Passage::new(need.robot_m[1] + 0.1, need.robot_m[1])]
+        } else {
+            need.passages.clone()
+        };
+        let far_m = passages.iter().map(|p| map.distances(&ends, p)).collect();
+        Self {
+            map,
+            need,
+            passages,
+            ends,
+            far_m,
+        }
+    }
+
+    /// Metres to a point from where the robots already are. `None` when they
+    /// cannot get there.
+    fn distance(&self, to: P2) -> Option<f64> {
+        let cell = self.map.index(to)?;
+        let mut far = self.far_m.iter().map(|f| f64::from(f[cell]));
+        far.find(|d| d.is_finite())
+    }
+
+    /// Whether the robots can really drive there from every one of their stops.
+    fn leads_from_all_stops_to(&self, to: P2) -> bool {
+        self.ends.iter().all(|end| {
+            let mut widths = self.passages.iter();
+            widths.any(|p| self.map.way(*end, to, p).is_some())
+        })
+    }
+
+    /// Whether the robots would get to one of these spots if water did not matter.
+    fn only_past_wet_machines(&self, spots: &[ChargerSite]) -> bool {
+        let dry = Passage {
+            avoid_wet: false,
+            ..self.passages[self.passages.len() - 1]
+        };
+        self.passages.iter().any(|p| p.avoid_wet)
+            && spots.iter().any(|site| {
+                way_in(self.map, site, self.need.robot_m).is_some_and(|way| {
+                    let mut ends = self.ends.iter();
+                    ends.all(|end| self.map.way(*end, way[0], &dry).is_some())
+                })
+            })
+    }
+
+    /// Whether these robots can turn at a spot and get there from all their stops.
+    fn can_use(&self, site: &ChargerSite) -> bool {
+        way_in(self.map, site, self.need.robot_m)
+            .is_some_and(|way| self.leads_from_all_stops_to(way[0]))
+    }
+}
+
+/// Whether robots of another kind can charge at a spot that is already planned.
+pub fn can_use(
+    layout: &ConfirmedLayout,
+    map: &RouteMap,
+    need: &ChargeNeed,
+    site: &ChargerSite,
+) -> bool {
+    follows_rules(site, layout, need) && Reach::new(map, need).can_use(site)
+}
+
+/// Best charger spots, up to `need.chargers` of them, and what is missing when
+/// there are fewer. A spot counts only if the robot has room to turn in front of
+/// it and a way there from all its stops, as wide as it needs with its load.
+pub fn plan_chargers(
+    layout: &ConfirmedLayout,
+    map: &RouteMap,
+    need: &ChargeNeed,
+    first_id: usize,
+    taken: &[ChargerSite],
+) -> ChargerPlan {
     let l = layout.layout();
-    let bounds = &l.bounds;
     // Facing each wall, in the order Rect::walls lists them.
     let facing = [-FRAC_PI_2, 0.0, FRAC_PI_2, PI];
-    let waits: Vec<P2> = need
-        .lanes
-        .iter()
-        .flat_map(|lane| [lane.first(), lane.last()])
-        .flatten()
-        .copied()
-        .collect();
-    let passage = Passage::new(need.robot_m[1] + 0.1, need.robot_m[1]);
-    let from_waits = map.distances(&waits, &passage);
-    let mut spots: Vec<(f64, ChargerSite)> = Vec::new();
-    for ((name, [a, b]), yaw) in bounds.walls().into_iter().zip(facing) {
+    let reach = Reach::new(map, need);
+    let (mut allowed, mut can_turn) = (false, false);
+    let mut spots: Vec<ChargerSite> = Vec::new();
+    // What stops a robot at one spot stops it right beside that spot as well.
+    let mut shut: Vec<ChargerSite> = Vec::new();
+    let far_from = |shut: &[ChargerSite], site: &ChargerSite| {
+        let mut shut = shut.iter();
+        shut.all(|s| dist(s.position, site.position) >= 0.5)
+    };
+    for ((name, [a, b]), yaw) in l.bounds.walls().into_iter().zip(facing) {
         if !l.wall_seen(name) {
             continue;
         }
@@ -151,24 +317,28 @@ pub fn place_chargers(
             if !follows_rules(&site, layout, need) {
                 continue;
             }
-            // There and back from the nearest place where the robots already wait.
-            let gate = gate(&site, need.robot_m);
-            let Some(way) = map
-                .index(gate)
-                .map(|i| from_waits[i])
-                .filter(|d| d.is_finite())
-            else {
+            allowed = true;
+            let Some(way) = way_in(map, &site, need.robot_m) else {
                 continue;
             };
-            site.detour_m = 2.0 * (f64::from(way) + dist(gate, site.position));
+            can_turn = true;
+            // There and back from the nearest place where the robots already wait.
+            let Some(far) = reach.distance(way[0]) else {
+                if far_from(&shut, &site) {
+                    shut.push(site);
+                }
+                continue;
+            };
+            site.detour_m = 2.0 * (far + dist(way[0], site.position));
             let side = name.trim_start_matches("wall:");
             site.why = reasons(&site, side, layout);
-            spots.push((site.detour_m, site));
+            spots.push(site);
         }
     }
-    spots.sort_by(|x, y| x.0.total_cmp(&y.0));
+    spots.sort_by(|x, y| x.detour_m.total_cmp(&y.detour_m));
+    let mut can_get_there = false;
     let mut chosen: Vec<ChargerSite> = Vec::new();
-    for (_, mut site) in spots {
+    for mut site in spots {
         if chosen.len() >= need.chargers as usize {
             break;
         }
@@ -178,12 +348,51 @@ pub fn place_chargers(
                 >= CLEAR_LEFT_M.value + CLEAR_RIGHT_M.value + BETWEEN_CHARGERS_M.value
                 && !overlap(&here, &clear_area(o, need.robot_m))
         });
+        // The way there is worked out last, because that takes longest.
+        if !far_from(&shut, &site) || !apart && can_get_there {
+            continue;
+        }
+        if !reach.can_use(&site) {
+            shut.push(site);
+            continue;
+        }
+        can_get_there = true;
         if apart {
             site.id = format!("charger_{}", first_id + chosen.len());
             chosen.push(site);
         }
     }
-    chosen
+    let missing = (chosen.len() < need.chargers as usize).then(|| {
+        let [long, wide] = need.robot_m;
+        let clear = clear_area(&ChargerSite::default(), need.robot_m);
+        let narrowest = reach.passages.iter().map(|p| p.width_m);
+        if !allowed {
+            format!(
+                "No wall has {:.1} m by {:.1} m of free floor in front of it that is away from doors, stored goods, wet machines and the driving lanes",
+                2.0 * clear.half[0] + OFF_WALL_M,
+                2.0 * clear.half[1]
+            )
+        } else if !can_turn {
+            format!(
+                "It needs a free circle of {:.1} m to turn in front of a charger, and no free wall has that",
+                long.hypot(wide) + 2.0 * TURN_ROOM_M
+            )
+        } else if !can_get_there && reach.only_past_wet_machines(&shut) {
+            "It is not splash-proof, and its only way to a free wall leads past a wet machine"
+                .to_string()
+        } else if !can_get_there {
+            format!(
+                "It has no way from its stops to a free wall that is {:.2} m wide, with room to turn",
+                narrowest.fold(f64::INFINITY, f64::min)
+            )
+        } else {
+            "Other chargers take up the walls it can get to".to_string()
+        }
+    });
+    ChargerPlan {
+        sites: chosen,
+        missing,
+    }
 }
 
 /// The hard rules. Breaking one rules a spot out, however handy it is.
@@ -217,13 +426,13 @@ fn follows_rules(site: &ChargerSite, layout: &ConfirmedLayout, need: &ChargeNeed
         let (line, strip) = door_areas(d, site_center(l.bounds.min, l.bounds.max));
         between(&parked, &line) >= FROM_DOOR_M.value && !overlap(&parked, &strip)
     });
-    let out_of_lane = need.lanes.iter().all(|lane| {
+    let half = need.robot_m[1] / 2.0 + 0.1;
+    let own = need.lanes.iter().map(|lane| (lane, half));
+    let others = need.other_lanes.iter().map(|(lane, half)| (lane, *half));
+    let out_of_lane = own.chain(others).all(|(lane, half)| {
         lane.windows(2).all(|w| {
             let n = (dist(w[0], w[1]) / 0.1).ceil().max(1.0) as usize;
-            (0..=n).all(|i| {
-                distance_to(&parked, lerp(w[0], w[1], i as f64 / n as f64))
-                    >= need.robot_m[1] / 2.0 + 0.1
-            })
+            (0..=n).all(|i| distance_to(&parked, lerp(w[0], w[1], i as f64 / n as f64)) >= half)
         })
     });
     away && doors && out_of_lane && free(&clear)

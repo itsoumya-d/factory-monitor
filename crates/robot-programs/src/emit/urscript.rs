@@ -1,6 +1,6 @@
 //! URScript for the arms of Universal Robots.
 
-use std::f64::consts::{FRAC_PI_3, PI};
+use std::f64::consts::PI;
 use std::fmt::Write as _;
 
 use robot_planner::kinematics::{CARRY_CLEARANCE_M, ToolPose};
@@ -8,7 +8,8 @@ use robot_planner::physics::{GRIP_S, RELEASE_S};
 use robot_planner::types::JobKind;
 
 use super::{DRAFT, EmitError, checked, comment};
-use crate::context::{Arm, TRAY, World, lerp, wrap};
+use crate::arms::{Pace, REDUCED_SPEED_M_S, clear_m, round_the_foot, target};
+use crate::context::World;
 use crate::types::{Plan, Step};
 
 /// The only calls an exported script makes. All of them stand in the URScript
@@ -20,9 +21,6 @@ pub const URSCRIPT_CALLS: &[&str] = &[
     "sleep",
 ];
 
-/// Usual limit for the speed of an arm that people can walk up to, m/s
-/// (reduced speed in ISO 10218).
-const REDUCED_SPEED_M_S: f64 = 0.25;
 /// Speed of the tool where nobody can get near, m/s. A careful start.
 const FENCED_SPEED_M_S: f64 = 0.5;
 /// Height of the shoulder of an arm above its mounting face, metres. A guess.
@@ -61,35 +59,57 @@ pub fn urscript(plan: &Plan, world: &World) -> Result<String, EmitError> {
     let mut body = String::new();
     let stacks = matches!(job.kind, JobKind::Palletise { .. });
     let rounds = if stacks { arm.cell.places.len() } else { 1 };
-    let (mut hand, mut moved_m, mut items) = (arm.cell.pick, 0.0, 0);
+    let waits = |s: &Step| matches!(s, Step::WaitFor { .. });
+    let restarts = plan.steps.iter().any(waits);
+    let first_move = plan.steps.iter().position(|s| target(&arm, s, 0).is_some());
+    let last_wait = plan.steps.iter().rposition(waits);
+    if let Some(step) = last_wait.filter(|w| first_move.is_some_and(|m| m < *w)) {
+        return Err(EmitError::NoSuchStep {
+            step,
+            why: "When no item comes in time, the round starts again from its first step. This script can do that only before the arm has moved. Put wait_for before the first pick.".to_string(),
+        });
+    }
+    let mut hand = arm.cell.pick;
     for round in 0..rounds {
+        // A wait that takes too long starts the round again from its first step, as
+        // in the simulation. Whatever follows a wait stands inside its "if".
+        let mut depth = 1;
+        let mut line = |depth: usize, text: String| {
+            let _ = writeln!(body, "{}{text}", "  ".repeat(depth));
+        };
+        if restarts {
+            line(1, "done = False".to_string());
+            line(1, "while done == False:".to_string());
+            depth = 2;
+        }
         for step in &plan.steps {
-            let (to, picks) = match step {
+            match step {
                 Step::WaitFor { timeout_s, .. } => {
-                    let _ = writeln!(body, "  wait_for_input(0, {timeout_s:.0})");
-                    continue;
+                    line(depth, format!("if wait_for_input(0, {timeout_s:.0}):"));
+                    depth += 1;
                 }
-                Step::Wait { seconds } => {
-                    let _ = writeln!(body, "  sleep({seconds:.1})");
-                    continue;
-                }
-                Step::Pick { station, .. } => (point(&arm, station), true),
-                Step::PlaceOnPallet { .. } => (arm.cell.places[round], false),
-                Step::PlaceAt { station, .. } => (point(&arm, station), false),
-                Step::GoTo { .. } | Step::Load { .. } | Step::Unload { .. } => continue,
+                Step::Wait { seconds } => line(depth, format!("sleep({seconds:.1})")),
+                _ => {}
+            }
+            let Some((to, picks)) = target(&arm, step, round) else {
+                continue;
             };
             let clear = clear_m(&arm, hand, to);
-            let mut before = hand;
             for via in round_the_foot(hand, to) {
-                let _ = writeln!(body, "  over({}, {clear:.4})", at(via));
-                moved_m += apart(before, via);
-                before = via;
+                line(depth, format!("over({}, {clear:.4})", at(via)));
             }
-            moved_m += apart(before, to) + 2.0 * (clear - to.xyz[2]);
-            items += u32::from(picks);
             let call = if picks { "pick_item" } else { "put_item" };
-            let _ = writeln!(body, "  {call}({}, {:.4}, {clear:.4})", at(to), to.xyz[2]);
+            line(
+                depth,
+                format!("{call}({}, {:.4}, {clear:.4})", at(to), to.xyz[2]),
+            );
             hand = to;
+        }
+        if restarts {
+            line(depth, "done = True".to_string());
+            for d in (1..depth).rev() {
+                line(d, "end".to_string());
+            }
         }
     }
     if stacks {
@@ -107,17 +127,13 @@ pub fn urscript(plan: &Plan, world: &World) -> Result<String, EmitError> {
     let low = grips().fold(f64::INFINITY, f64::min);
     let high = grips().fold(0.0, f64::max) + arm.item.size_m[2] + CARRY_CLEARANCE_M;
     let pedestal = ((low + high) / 2.0 - SHOULDER_M).max(0.0);
-    let need_s = match &job.kind {
-        JobKind::Palletise { items_per_min, .. } => 60.0 / items_per_min,
-        JobKind::Tend { cycles_per_h, .. } => 1800.0 / cycles_per_h,
-        _ => 0.0,
-    };
-    let takes_s = moved_m / speed / f64::from(items.max(1)) + GRIP_S.value + RELEASE_S.value;
-    let verdict = if takes_s > need_s {
-        "Too slow for this job. A faster program needs a fence or a scanner, and a safety check."
-    } else {
+    let pace = Pace::new(plan, job, &arm, speed);
+    let verdict = if pace.keeps_up() {
         "Fast enough for this job."
+    } else {
+        "Too slow for this job. A faster program needs a fence or a scanner, and a safety check."
     };
+    let Pace { takes_s, need_s } = pace;
     let [x, y, yaw] = arm.cell.base;
     Ok(format!(
         r#"# {DRAFT}
@@ -126,6 +142,7 @@ pub fn urscript(plan: &Plan, world: &World) -> Result<String, EmitError> {
 # Base: the robot stands at x {x:.2} m, y {y:.2} m on the hall map, with the x axis of its base turned {:.1} degrees.
 # Set first in the installation: the tool centre point at the grip face, the payload with and without an item, and the safety limits.
 # Input 0: an item waits. Output 0: suction on. Output 1: the pallet is full.
+# When no item comes in time, the round starts again from its first step. The arm never gives up by itself.
 # Bring the arm by hand above the pick point before each start.
 def {}():
   # Height of the mounting face above the floor. Planned, not measured: check it.
@@ -138,9 +155,10 @@ def {}():
       sleep(0.1)
       waited = waited + 0.1
       if waited > limit_s:
-        halt
+        return False
       end
     end
+    return True
   end
   def over(x, y, rx, ry, clear):
     movel(p[x, y, clear - pedestal_m, rx, ry, 0], a=accel, v=speed)
@@ -168,38 +186,6 @@ def {}():
         GRIP_S.value,
         RELEASE_S.value,
     ))
-}
-
-fn point(arm: &Arm, station: &str) -> ToolPose {
-    let tray = arm.cell.places.first().filter(|_| station == TRAY);
-    tray.copied().unwrap_or(arm.cell.pick)
-}
-
-/// Height of the grip face at which an item in the gripper clears both places.
-fn clear_m(arm: &Arm, from: ToolPose, to: ToolPose) -> f64 {
-    from.xyz[2].max(to.xyz[2]) + arm.item.size_m[2] + CARRY_CLEARANCE_M
-}
-
-/// Points on the way from one place to another, first the start itself. They
-/// follow a curve round the base on its front side, never more than 60 degrees
-/// apart, because a straight line could lead through the foot of the arm.
-fn round_the_foot(from: ToolPose, to: ToolPose) -> Vec<ToolPose> {
-    let polar = |p: ToolPose| [p.xyz[1].atan2(p.xyz[0]), p.xyz[0].hypot(p.xyz[1])];
-    let (a, b) = (polar(from), polar(to));
-    let n = ((a[0] - b[0]).abs() / FRAC_PI_3).ceil().max(1.0) as u32;
-    let points = (0..n).map(|i| {
-        let t = f64::from(i) / f64::from(n);
-        let [angle, far] = lerp(a, b, t);
-        ToolPose {
-            xyz: [far * angle.cos(), far * angle.sin(), from.xyz[2]],
-            yaw: from.yaw + wrap(to.yaw - from.yaw) * t,
-        }
-    });
-    points.collect()
-}
-
-fn apart(a: ToolPose, b: ToolPose) -> f64 {
-    (a.xyz[0] - b.xyz[0]).hypot(a.xyz[1] - b.xyz[1])
 }
 
 /// Position on the floor, and the turn vector of a tool that points straight down.

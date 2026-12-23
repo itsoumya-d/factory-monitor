@@ -89,7 +89,14 @@ fn orders_have_the_shape_of_vda_5050_version_3() {
             o["nodes"].as_array().unwrap(),
             o["edges"].as_array().unwrap(),
         );
-        assert_eq!(nodes[0]["nodeDescriptor"], DRAFT);
+        let note = nodes[0]["nodeDescriptor"].as_str().unwrap();
+        // The standard has no time limit for a wait, so the note gives it.
+        let limit = plan.steps.iter().find_map(|s| match s {
+            Step::WaitFor { timeout_s, .. } => Some(format!("{timeout_s:.0} s")),
+            _ => None,
+        });
+        assert!(note.starts_with(DRAFT) && note.contains(&limit.unwrap()));
+        assert!(note.contains("starts again from step 0"), "{note}");
         assert_eq!(edges.len() + 1, nodes.len());
 
         let mut all: Vec<&Value> = nodes.iter().chain(edges).collect();
@@ -185,6 +192,31 @@ fn narrow_places_and_wishes_lower_the_speed_in_the_order() {
         }
     }
     assert!(speeds(&plan).iter().all(|v| *v <= 0.5));
+}
+
+#[test]
+fn every_wish_for_a_lower_speed_is_in_the_tree() {
+    let world = BOTTLING.world();
+    let mut plan = bought(&BOTTLING, "preforms");
+    // Slower on the way with the load only.
+    let Step::GoTo { max_speed_m_s, .. } = &mut plan.steps[3] else {
+        panic!()
+    };
+    *max_speed_m_s = Some(0.6);
+    let (found, comments) = read_xml(&nav2_tree(&plan, &world).unwrap()).unwrap();
+    // The limit that holds when each drive begins.
+    let mut limit = None;
+    let mut drives = Vec::new();
+    for e in &found {
+        match e.0.as_str() {
+            "LimitSpeed" => limit = value(e, "max_speed_m_s").map(|v| v.parse::<f64>().unwrap()),
+            "NavigateToPose" => drives.push(limit.unwrap()),
+            _ => {}
+        }
+    }
+    assert_eq!(drives, [1.2, 0.6]);
+    assert!(comments[0].contains("LimitSpeed must hold until the next LimitSpeed"));
+    assert!(comments[0].contains("starts again from the top"));
 }
 
 // ---- Behaviour trees ----
@@ -531,6 +563,62 @@ fn scripts_stay_slow_near_people_within_reach_and_off_their_own_foot() {
     }
 }
 
+#[test]
+fn a_script_starts_the_round_again_when_no_item_comes() {
+    let world = BOTTLING.world();
+    let plan = bought(&BOTTLING, "stack_cases");
+    let text = urscript(&plan, &world).unwrap();
+    let lines = code(&text);
+    assert!(
+        lines.iter().all(|l| l.trim() != "halt"),
+        "it never gives up"
+    );
+    // Each of the 60 rounds repeats until its item is on the pallet, and moves the
+    // arm only after the wait.
+    let count = |w: &str| lines.iter().filter(|l| l.trim().starts_with(w)).count();
+    assert_eq!(count("while done == False:"), 60);
+    assert_eq!(count("if wait_for_input(0, "), 60);
+    let mut waited = false;
+    for l in lines.iter().map(|l| l.trim()) {
+        match l {
+            _ if l.starts_with("if wait_for_input") => waited = true,
+            "done = False" => waited = false,
+            _ if l.starts_with("pick_item(") => assert!(waited),
+            _ => {}
+        }
+    }
+    // After the arm has moved it could not start again from the first step.
+    let mut late = bought(&WORKSHOP, "leak_test");
+    let wait = late.steps.remove(0);
+    late.steps.insert(2, wait);
+    let r = urscript(&late, &WORKSHOP.world());
+    assert!(
+        matches!(r, Err(EmitError::NoSuchStep { step: 2, .. })),
+        "{r:?}"
+    );
+}
+
+/// The checks, the simulation and the script count with the same seconds.
+#[test]
+fn the_script_and_the_finding_name_the_same_time_for_an_item() {
+    let world = BOTTLING.world();
+    let plan = bought(&BOTTLING, "stack_cases");
+    let after = |text: &str, words: &str| -> f64 {
+        let at = text.find(words).unwrap() + words.len();
+        text[at..].split(' ').next().unwrap().parse().unwrap()
+    };
+    let script = urscript(&plan, &world).unwrap();
+    let found = robot_programs::check::check(&plan, &world);
+    let said = &found
+        .iter()
+        .find(|f| f.code == "arm_needs_guard")
+        .unwrap()
+        .message;
+    let takes = after(said, "one item takes about ");
+    assert_eq!(takes, after(&script, "one item takes about "));
+    assert!(takes > 12.0, "slower than the line");
+}
+
 // ---- What must not come out ----
 
 #[test]
@@ -574,6 +662,8 @@ fn programs_with_mistakes_or_for_other_robots_are_not_exported() {
         matches!(r, Err(EmitError::NoSuchStep { step: 5, .. })),
         "{r:?}"
     );
+    let said = r.unwrap_err().to_string();
+    assert!(said.contains("Step 5") && said.contains("from 0"), "{said}");
     assert!(
         nav2_tree(&pause, &world)
             .unwrap()

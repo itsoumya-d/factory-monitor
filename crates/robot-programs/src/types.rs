@@ -91,6 +91,31 @@ pub struct Finding {
     pub message: String,
 }
 
+/// How one robot spent a simulated shift. Shares are 0 to 1 of the whole time.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RobotReport {
+    /// Name with a number, as in the findings.
+    pub name: String,
+    pub robot_id: String,
+    pub job_ids: Vec<String>,
+    /// Driving, loading and standing for people. The same as in `utilisation`.
+    pub busy: f64,
+    /// Standing because another robot was in the way.
+    pub blocked: f64,
+    /// Standing because of people. Part of `busy`.
+    pub held_by_people: f64,
+    pub charging: f64,
+    /// Nothing to do yet.
+    pub waiting: f64,
+    /// Lowest charge of its battery, 0 to 1. `None` for a fixed arm, or when the
+    /// maker gives no battery size.
+    pub lowest_battery: Option<f64>,
+    /// Hours a full battery would last at this pace, worn as in the options.
+    pub battery_lasts_h: Option<f64>,
+    pub charge_visits: u32,
+}
+
 /// Position of every moving thing at one instant, for the viewer.
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -118,7 +143,12 @@ pub struct SimReport {
     pub collisions: u32,
     /// Times a robot stopped for somebody in its way.
     pub protective_stops: u32,
+    /// Closest that anybody came to a robot while it moved, metres from body to
+    /// body.
     pub closest_person_m: Option<f64>,
+    /// The same for robots that stood still. People squeeze past those.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub closest_person_standing_m: Option<f64>,
     pub trips_done: u32,
     pub items_produced: u32,
     pub items_stacked: u32,
@@ -127,8 +157,11 @@ pub struct SimReport {
     pub worst_backlog: u32,
     pub lowest_battery: Option<f64>,
     pub charge_visits: u32,
-    /// Busy share of each robot, 0 to 1.
+    /// Busy share of each robot, 0 to 1, in the order of `robots`.
     pub utilisation: Vec<f64>,
+    /// The same with names, and what else each robot did. Mobile robots first.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub robots: Vec<RobotReport>,
     pub kept_up: bool,
     pub findings: Vec<Finding>,
 }

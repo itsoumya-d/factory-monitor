@@ -74,6 +74,12 @@ pub const MU_DRY: Constant = constant("Grip of the drive wheels on a dry floor",
 pub const DRIVE_EFFICIENCY: Constant = constant("Motor and gearbox efficiency", 0.75, "", ASSUMED);
 pub const DRIVE_ACCEL: Constant =
     constant("How hard a mobile robot speeds up", 0.3, "m/s²", MIR250);
+pub const TURN_RAD_S: Constant = constant(
+    "How fast a mobile robot turns on the spot",
+    0.6,
+    "rad/s",
+    ASSUMED,
+);
 pub const BRAKE_DECEL: Constant = constant(
     "How hard a mobile robot brakes, from its safety field sizes",
     1.2,
@@ -182,6 +188,7 @@ pub const MOBILE_CONSTANTS: &[Constant] = &[
     MU_DRY,
     DRIVE_EFFICIENCY,
     DRIVE_ACCEL,
+    TURN_RAD_S,
     BRAKE_DECEL,
     MOBILE_AUX_W,
     PERSON_CLEARANCE_M,

@@ -6,9 +6,11 @@ use std::fmt::Write as _;
 use robot_planner::physics::{LOAD_S, SLOW_ZONE_M_S};
 use robot_planner::types::{Job, JobKind, Load};
 
+use crate::arms::guard;
+use crate::author::template_for;
 use crate::check::{
     CASE_READY, CHARGE_RANGE, LOAD_READY, LONGEST_PAUSE_S, LONGEST_WAIT_S, MOST_STEPS, MOST_UNITS,
-    PALLET_FULL, good_timeout_s, grip_height_m, items_on_pallet,
+    PALLET_FULL, charge_levels, good_timeout_s, grip_height_m, items_on_pallet,
 };
 use crate::context::{Robot, TRAY, World};
 
@@ -23,7 +25,7 @@ One JSON object with these fields and no others:
 - "units": whole number. How many of these robots run the program.
 - "steps": list of steps. One round. The robot repeats it until the shift ends.
 - "charge_below": number or left out. Mobile robots go and charge at this battery level, by themselves, between two rounds.
-- "charge_until": number or left out. They leave the charger at this level.
+- "charge_until": number or left out. They leave the charger at this level, or a little sooner when an arm needs them for a full pallet.
 
 A step is one object. "do" says what it is. All other fields are needed unless it says so:
 - {"do": "go_to", "station": ID, "max_speed_m_s": NUMBER} Drive to a station or door. "max_speed_m_s" may be left out. It can only lower the safe limit.
@@ -32,8 +34,9 @@ A step is one object. "do" says what it is. All other fields are needed unless i
 - {"do": "pick", "station": ID, "height_m": NUMBER} Arm: take the item there.
 - {"do": "place_on_pallet", "station": ID} Arm: put the item in the next free slot. The arm finds the slot by itself.
 - {"do": "place_at", "station": ID, "height_m": NUMBER} Arm: put the item down there.
-- {"do": "wait_for", "signal": SIGNAL, "timeout_s": NUMBER} Wait for a signal. When the time is over, the round starts again.
+- {"do": "wait_for", "signal": SIGNAL, "timeout_s": NUMBER} Wait for a signal. When the time is over, the round starts again from step 0.
 - {"do": "wait", "seconds": NUMBER} Stand still.
+Steps are counted from 0, here and in everything you get back.
 The robot drives round people and other robots, slows down in narrow places and stops for people by itself. Do not write steps for that.
 "#;
 
@@ -182,8 +185,8 @@ fn describe_job(out: &mut String, job: &Job, world: &World) {
 
 fn describe_robots(out: &mut String, job: &Job, world: &World) {
     out.push_str("\n## Robots for this job, the suggested one first\n");
-    let units = world.assignment(&job.id).map_or(1, |a| a.units.max(1));
     for (id, robot) in robots(world, job) {
+        let units = world.units(job, id);
         let _ = writeln!(out, "robot_id: {} {}", quoted(id), quoted(&robot.name()));
         if matches!(robot, Robot::Concept(_)) {
             out.push_str("- Made to measure for this site. Nobody has built it yet.\n");
@@ -218,12 +221,22 @@ fn describe_robots(out: &mut String, job: &Job, world: &World) {
                 ),
                 None => writeln!(out, "- units: {units} should be enough."),
             };
-            let serves = |c: &robot_planner::types::ChargerSite| c.serves.iter().any(|s| s == id);
-            out.push_str(if world.proposal.chargers.iter().any(serves) {
-                "- It has a charging station. charge_below and charge_until are needed.\n"
-            } else {
-                "- It has no charging station. Leave out charge_below and charge_until.\n"
-            });
+            if let Some(stand) = m.stand() {
+                let _ = writeln!(out, "- {stand} The owner has to put it there.");
+            }
+            let _ = match world.no_charger(id) {
+                None => {
+                    let [below, until] = charge_levels(job, &m);
+                    writeln!(
+                        out,
+                        "- It has a charging station. charge_below and charge_until are needed. Good values: charge_below {below}, charge_until {until}. Then each stop at the charger is short and no load waits long."
+                    )
+                }
+                Some(why) => writeln!(
+                    out,
+                    "- It has no charging station. {why} Leave out charge_below and charge_until."
+                ),
+            };
         }
         if let Some(arm) = world.arm(job, id) {
             let _ = writeln!(
@@ -245,6 +258,10 @@ fn describe_robots(out: &mut String, job: &Job, world: &World) {
                     );
                 }
             }
+            let plan = template_for(world, job, id);
+            if let Some((finding, _)) = plan.and_then(|p| guard(&p, job, &arm, world)) {
+                let _ = writeln!(out, "- {}", finding.message);
+            }
         }
     }
 }
@@ -265,7 +282,12 @@ fn describe_places(out: &mut String, world: &World) {
     }
     for d in &l.doors {
         let wide = (d.b[0] - d.a[0]).hypot(d.b[1] - d.a[1]);
-        let _ = writeln!(out, "- {} a door, {wide:.1} m wide", quoted(&d.id));
+        let what = if d.is_exit {
+            "a door and emergency exit"
+        } else {
+            "a door"
+        };
+        let _ = writeln!(out, "- {} {what}, {wide:.1} m wide", quoted(&d.id));
     }
 }
 
@@ -305,7 +327,7 @@ fn describe_rules(out: &mut String, job: &Job, world: &World) {
         };
         writeln!(
             out,
-            "- Use only go_to, wait_for, load, unload and wait.\n- Load only at {}, unload only at {}. go_to comes first each time.\n- wait_for comes before load, or the robot drives off with nothing.\n- \"seconds\" of load and unload is {:.0} to {LONGEST_PAUSE_S:.0}. Nobody has timed it here yet, so do not go lower.\n- No second load while one is on board. The round ends with nothing on board.\n- \"units\" is 1 to {MOST_UNITS}.\n- charge_below and charge_until go together. Both are {} to {}, and charge_below is the smaller one. 0.3 and 0.8 are good.\n- Leave out \"max_speed_m_s\" unless there is a reason to go slower.{limit}",
+            "- Use only go_to, wait_for, load, unload and wait.\n- Load only at {}, unload only at {}. go_to comes first each time.\n- wait_for comes before load, or the robot drives off with nothing.\n- \"seconds\" of load and unload is {:.0} to {LONGEST_PAUSE_S:.0}. Nobody has timed it here yet, so do not go lower.\n- No second load while one is on board. No wait_for while one is on board. The round ends with nothing on board.\n- Never go_to an emergency exit, unless this job loads or unloads there. Never use wait or wait_for while the robot stands at a door. People have to get out.\n- \"units\" is 1 to {MOST_UNITS}.\n- charge_below and charge_until go together. Both are {} to {}, and charge_below is the smaller one.\n- Leave out \"max_speed_m_s\" unless there is a reason to go slower.{limit}",
             quoted(from),
             quoted(to),
             LOAD_S.value,
@@ -320,8 +342,8 @@ fn describe_rules(out: &mut String, job: &Job, world: &World) {
         };
         writeln!(
             out,
-            "- Use only wait_for, pick, {put} and wait.\n- wait_for comes before the first pick.\n- Use the heights given above. More than 3 cm off, and the gripper misses.\n- One item at a time. The round ends with an empty gripper."
+            "- Use only wait_for, pick, {put} and wait.\n- wait_for comes before the first pick.\n- Use the heights given above, to the millimetre. More than 5 mm too low presses the gripper into the goods, and more than 1 cm too high holds nothing.\n- One item at a time. No wait_for while it hangs on the gripper. The round ends with an empty gripper."
         )
     };
-    out.push_str("- The program passes when nobody and nothing is touched, no battery runs flat and the work keeps up for the whole shift.\n");
+    out.push_str("- The program passes when nobody and nothing is touched, no battery runs flat in a day and the work keeps up for the whole shift.\n");
 }

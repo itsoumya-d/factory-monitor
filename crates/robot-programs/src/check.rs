@@ -4,11 +4,11 @@
 //! and what to write instead. Claude reads them, and so does the owner.
 
 use robot_planner::cell::items_per_pallet;
-use robot_planner::physics::LOAD_S;
+use robot_planner::physics::{END_OF_LIFE, LOAD_S, MOBILE_AUX_W};
 use robot_planner::route::RouteError;
 use robot_planner::types::{Check, Job, JobKind};
 
-use crate::arms::HEIGHT_SLACK_M;
+use crate::arms::{grips, guard};
 use crate::context::{Arm, Mobile, Robot, TRAY, World};
 use crate::types::{Finding, Plan, Severity, Step};
 
@@ -278,6 +278,35 @@ impl Checker<'_> {
         }
     }
 
+    /// Doors have to stay open for people. A robot may only go to one that its job
+    /// loads or unloads at, and may not stand there for anything else.
+    fn door(&mut self, station: &str, [from, to]: [&str; 2]) {
+        if self.world.is_exit(station) && ![from, to].contains(&station) {
+            self.error(
+                "blocks_exit",
+                format!(
+                    "{station} is an emergency exit, and this job has nothing to do there. A robot may not drive to it or stand in it. This job needs only {from} and {to}."
+                ),
+            );
+        }
+    }
+
+    fn waits_in_door(&mut self, at: Option<&str>) {
+        if let Some(door) = at.filter(|a| self.world.is_door(a)) {
+            let exit = if self.world.is_exit(door) {
+                " It is an emergency exit."
+            } else {
+                ""
+            };
+            self.error(
+                "blocks_exit",
+                format!(
+                    "The robot would wait in the door {door}.{exit} People have to get through at all times, so it may stand there only to load and unload. Let it wait before it drives to the door, or go_to another station first."
+                ),
+            );
+        }
+    }
+
     fn mobile(&mut self, job: &Job, robot: Robot) {
         let (plan, world) = (self.plan, self.world);
         if plan.units == 0 || plan.units > MOST_UNITS {
@@ -304,6 +333,17 @@ impl Checker<'_> {
             Step::GoTo { station, .. } => Some(station.as_str()),
             _ => None,
         });
+        if let Some(stand) = unit.stand() {
+            let stacked = world.brief.jobs.iter().any(|j| {
+                matches!(&j.kind, JobKind::Palletise { pallet_station, .. } if pallet_station == from)
+            });
+            let arm = if stacked {
+                " An arm stacks this pallet, and its heights are planned for a pallet on the floor. Have the arm planned again with the stand."
+            } else {
+                ""
+            };
+            self.warn("needs_stand", format!("{stand}{arm}"));
+        }
         // Checked as it will run: round after round.
         let mut came_from = last_stop;
         let mut at: Option<&str> = None;
@@ -335,6 +375,7 @@ impl Checker<'_> {
                             self.way(&unit, f, station);
                         }
                     }
+                    self.door(station, [from, to]);
                     at = Some(station.as_str());
                     came_from = at;
                 }
@@ -373,6 +414,14 @@ impl Checker<'_> {
                     loaded = false;
                 }
                 Step::WaitFor { signal, .. } => {
+                    if loaded {
+                        self.error(
+                            "wait_with_load",
+                            "The robot waits for a signal with a load on board. When the time is over, the round would start again and pick up a second one. Put wait_for before load.".to_string(),
+                        );
+                    }
+                    // Before the first go_to it still stands where the last round ended.
+                    self.waits_in_door(at.or(came_from));
                     let pallets = world.is_pallet_spot(from);
                     if signal == LOAD_READY || signal == PALLET_FULL && pallets {
                         told_ready = true;
@@ -390,7 +439,7 @@ impl Checker<'_> {
                         );
                     }
                 }
-                Step::Wait { .. } => {}
+                Step::Wait { .. } => self.waits_in_door(at.or(came_from)),
                 Step::Pick { .. } | Step::PlaceOnPallet { .. } | Step::PlaceAt { .. } => {
                     self.error(
                         "wrong_step_for_robot",
@@ -415,7 +464,7 @@ impl Checker<'_> {
                 ),
             );
         }
-        self.charging(&unit);
+        self.charging(job, &unit);
     }
 
     fn unknown_place(&mut self, id: &str) {
@@ -486,38 +535,36 @@ impl Checker<'_> {
         }
     }
 
-    fn charging(&mut self, unit: &Mobile) {
+    fn charging(&mut self, job: &Job, unit: &Mobile) {
         let plan = self.plan;
-        let has_charger = self
-            .world
-            .proposal
-            .chargers
-            .iter()
-            .any(|c| c.serves.contains(&plan.robot_id));
+        let good = charge_levels(job, unit);
+        let good = format!("{} and {} are good values here.", good[0], good[1]);
+        let no_charger = self.world.no_charger(&plan.robot_id);
         let [low, high] = CHARGE_RANGE;
         match (plan.charge_below, plan.charge_until) {
-            (None, None) if !has_charger => self.warn(
+            (None, None) if no_charger.is_some() => self.warn(
                 "no_charger",
                 format!(
-                    "The planner found no place for a charging station for {}. Somebody has to charge it between shifts, or make room for a station.",
-                    unit.name
+                    "There is no charging station for {}. {} Somebody has to charge it when nobody needs it, or make room for a station. The program is right to leave out charge_below and charge_until.",
+                    unit.name,
+                    no_charger.unwrap_or_default()
                 ),
             ),
             (Some(below), Some(until)) => {
-                let good = |v: f64| (low..=high).contains(&v);
-                if !good(below) || !good(until) || below >= until {
+                let fits = |v: f64| (low..=high).contains(&v);
+                if !fits(below) || !fits(until) || below >= until {
                     self.error(
                         "bad_charge_levels",
                         format!(
-                            "charge_below is {below} and charge_until is {until}. Both must be from {low} to {high}, and charge_below must be the smaller one. 0.3 and 0.8 are good values."
+                            "charge_below is {below} and charge_until is {until}. Both must be from {low} to {high}, and charge_below must be the smaller one. {good}"
                         ),
                     );
                 }
-                if !has_charger {
+                if let Some(why) = no_charger {
                     self.error(
                         "no_charger",
                         format!(
-                            "There is no charging station for {}. Leave out charge_below and charge_until.",
+                            "There is no charging station for {}. {why} Leave out charge_below and charge_until.",
                             unit.name
                         ),
                     );
@@ -525,7 +572,10 @@ impl Checker<'_> {
             }
             _ => self.error(
                 "charge_levels_missing",
-                "A mobile robot needs both charge_below and charge_until, or its battery runs flat. 0.3 and 0.8 are good values.".to_string(),
+                format!(
+                    "{} has a charging station. It needs both charge_below and charge_until, or its battery runs flat. {good}",
+                    unit.name
+                ),
             ),
         }
     }
@@ -618,6 +668,12 @@ impl Checker<'_> {
                     holding = false;
                 }
                 Step::WaitFor { signal, .. } => {
+                    if holding {
+                        self.error(
+                            "wait_with_load",
+                            "The arm waits for a signal with an item in the gripper. When the time is over, the round would start again and pick a second one. Put wait_for before pick.".to_string(),
+                        );
+                    }
                     if signal == CASE_READY {
                         told_ready = true;
                     } else {
@@ -635,6 +691,9 @@ impl Checker<'_> {
             }
         }
         self.step = None;
+        if let Some((finding, _)) = guard(plan, job, &arm, world).filter(|(_, p)| !p.keeps_up()) {
+            self.found.push(finding);
+        }
         if holding {
             self.error(
                 "item_left_in_gripper",
@@ -678,18 +737,43 @@ impl Checker<'_> {
             self.error(
                 "out_of_reach",
                 format!(
-                    "height_m is {height_m} and the arm works from {low:.2} m to {high:.2} m. The top of the item is at {top:.2} m, so use that."
+                    "height_m is {height_m} and the arm works from {low:.2} m to {high:.2} m. The top of the item is at {top:.3} m, so use that."
                 ),
             );
-        } else if (height_m - top).abs() > HEIGHT_SLACK_M {
+        } else if !grips(height_m, top) {
+            let would = if height_m < top {
+                "The gripper would press into the goods."
+            } else {
+                "The gripper would close above the item and hold nothing."
+            };
             self.error(
                 "wrong_height",
                 format!(
-                    "height_m is {height_m}, but the top of the item at {station} is {top:.2} m above the floor. The gripper holds it from above, so use {top:.2}."
+                    "height_m is {height_m}, but the top of the item at {station} is {top:.3} m above the floor. {would} Use {top:.3}."
                 ),
             );
         }
     }
+}
+
+/// Good charging levels for a robot on a job. Each stop at the charger is short, a
+/// third of the time between two loads but at least three minutes. A long one
+/// would leave loads standing, and an arm that fills pallets with them.
+pub(crate) fn charge_levels(job: &Job, unit: &Mobile) -> [f64; 2] {
+    let every_s = match &job.kind {
+        JobKind::Move { trips_per_h, .. } => 3600.0 / trips_per_h,
+        _ => f64::INFINITY,
+    };
+    let Some(battery_wh) = unit.battery_wh else {
+        return [0.3, 0.8];
+    };
+    let stop_s = (every_s / 3.0).clamp(180.0, 1800.0);
+    let gain_wh = (unit.charge_w - MOBILE_AUX_W.value).max(0.0) * stop_s / 3600.0;
+    let share = gain_wh / (battery_wh * END_OF_LIFE.value).max(1.0);
+    [
+        ((0.8 - share.clamp(0.05, 0.5)) * 100.0).round() / 100.0,
+        0.8,
+    ]
 }
 
 /// How long to wait for the next load or item of a job. Loads that other robots

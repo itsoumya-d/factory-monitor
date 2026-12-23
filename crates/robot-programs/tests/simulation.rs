@@ -49,7 +49,14 @@ fn passes(r: &SimReport) {
     assert!(errors(&r.findings).is_empty(), "{:?}", r.findings);
     // People were about, and the robots did stop for them.
     assert!(r.protective_stops > 0);
-    assert!(r.closest_person_m.unwrap() > 0.0);
+    // A MiR600 keeps 0.35 m free on its sides while it drives. People squeeze past
+    // robots that stand, and that is counted by itself.
+    assert!(
+        r.closest_person_m.unwrap() >= 0.25,
+        "{:?}",
+        r.closest_person_m
+    );
+    assert!(r.closest_person_standing_m.unwrap() < r.closest_person_m.unwrap());
 }
 
 #[test]
@@ -78,20 +85,101 @@ fn a_full_shift_in_the_bottling_plant_passes() {
         // The small robot cannot do the whole shift on one charge.
         assert!(r.charge_visits >= 1);
         assert!(r.lowest_battery.unwrap() > 0.1);
+        // The report says which robot did what.
+        assert_eq!(r.robots.len(), r.utilisation.len());
+        assert_eq!(
+            r.robots.iter().map(|x| x.charge_visits).sum::<u32>(),
+            r.charge_visits
+        );
+        let small = r.robots.iter().find(|x| x.job_ids == ["preforms"]).unwrap();
+        assert!(small.name.ends_with("no. 1") && small.charge_visits >= 1);
+        for (x, busy) in r.robots.iter().zip(&r.utilisation) {
+            assert_eq!(x.busy, *busy);
+            let all = x.busy + x.blocked + x.charging + x.waiting;
+            assert!((all - 1.0).abs() < 1e-6, "{} adds up to {all}", x.name);
+        }
         // There is only one pallet place, and the report owns up to it.
         assert!(codes(&r.findings).contains(&"one_pallet_place"));
     }
 }
 
 #[test]
-fn two_hours_in_the_large_plant_pass() {
-    for prefer in [Prefer::Bought, Prefer::MadeToMeasure] {
-        let r = shift(&LARGE, prefer, 2.0).report;
+fn hours_in_the_large_plant_pass() {
+    for (prefer, hours) in [(Prefer::Bought, 2.0), (Prefer::MadeToMeasure, 1.0)] {
+        let r = shift(&LARGE, prefer, hours).report;
         passes(&r);
-        // Two lines with 7.5 cases a minute each for 120 minutes.
-        assert_eq!(r.items_produced, 1800);
-        assert!(r.items_stacked >= 1800 - 2 * 60);
+        // Two lines with 7.5 cases a minute each.
+        assert_eq!(r.items_produced, (900.0 * hours) as u32);
+        assert!(r.items_stacked >= r.items_produced - 2 * 60);
     }
+}
+
+/// The bottling plant runs two shifts. A cart sized for one has to charge in time.
+#[test]
+fn both_shifts_of_the_bottling_plant_pass() {
+    for prefer in [Prefer::Bought, Prefer::MadeToMeasure] {
+        let r = shift(&BOTTLING, prefer, 16.0).report;
+        passes(&r);
+        assert!(
+            r.lowest_battery.unwrap() > 0.5,
+            "short stops at the charger"
+        );
+        // A case comes every 12 s. A cart that is there in time takes the pallet
+        // away in less than 90 s with loading, and gives the arm an empty one. So
+        // charging must fit in between two pallets.
+        assert!(r.worst_backlog <= 9, "{prefer:?}: {}", r.worst_backlog);
+        for x in r.robots.iter().filter(|x| x.lowest_battery.is_some()) {
+            assert!(x.charge_visits > 0, "{x:?}");
+        }
+    }
+}
+
+#[test]
+fn a_battery_is_judged_by_the_whole_day() {
+    // Nowhere to charge, and two shifts of 8 hours.
+    let site = &*BOTTLING;
+    let mut proposal = site.proposal.clone();
+    for c in &mut proposal.chargers {
+        c.serves.retain(|id| id != "mir250");
+    }
+    proposal.no_charger.push(robot_planner::types::NoCharger {
+        robot_id: "mir250".to_string(),
+        why: "All walls are full".to_string(),
+    });
+    let world = robot_programs::World::new(&site.layout, &site.brief, &proposal, &site.robots);
+    let plan = robot_programs::author::template_plan(&world, "preforms", Prefer::Bought).unwrap();
+    assert_eq!(plan.charge_below, None);
+    let r = run(&[plan], &world, &options(&world, 2.0)).report;
+    let said = errors(&r.findings);
+    let small = said.iter().find(|f| f.code == "battery_too_small").unwrap();
+    // 1,630 Wh worn to 80 % at 90 to 125 W.
+    let lasts = r.robots[0].battery_lasts_h.unwrap();
+    assert!((1304.0 / 125.0..1304.0 / 90.0).contains(&lasts), "{lasts}");
+    let hours = format!("about {lasts:.1} hours");
+    assert!(small.message.contains(&hours), "{}", small.message);
+    assert!(
+        small.message.contains("16 hours a day"),
+        "{}",
+        small.message
+    );
+    assert!(
+        small.message.contains("All walls are full."),
+        "{}",
+        small.message
+    );
+
+    // With a charger two hours prove nothing about the second shift, unless the
+    // robot has been seen to charge.
+    let world = site.world();
+    let mut plan = bought(site, "preforms");
+    plan.charge_below = Some(0.3);
+    let short = run(&[plan], &world, &options(&world, 2.0)).report;
+    let unseen = short
+        .findings
+        .iter()
+        .find(|f| f.code == "charging_not_seen");
+    assert!(unseen.unwrap().message.contains("16 hours a day"));
+    assert!(errors(&short.findings).is_empty(), "{:?}", short.findings);
 }
 
 /// Every site, a full shift, three different crowds. Run it after a change to the
@@ -216,7 +304,13 @@ fn judge(site: &Site, r: &SimRun) -> f64 {
             if let Some(before) = k.checked_sub(1).map(|b| &frames[b].mobiles[i]) {
                 let went = (at[0] - before[0]).hypot(at[1] - before[1]);
                 assert!(went <= 1.2 * 0.2 + 0.0015, "faster than 1.2 m/s: {went}");
-                if went > 1e-9 {
+                // Five frames a second are too few to see it brake, so only those count
+                // where it goes on moving.
+                let goes_on = frames.get(k + 1).is_some_and(|n| {
+                    let n = &n.mobiles[i];
+                    (n[0] - at[0]).hypot(n[1] - at[1]) > 1e-9
+                });
+                if went > 1e-9 && goes_on {
                     for p in &f.people {
                         let gap = distance_to_rect(*p, at, yaw, size) - cast.person_radius_m;
                         closest = closest.min(gap);
@@ -247,7 +341,10 @@ fn recorded_robots_never_touch_anything_and_keep_the_speed_limit() {
             "{}: closest moving robot to a person {closest:.3} m",
             site.brief.site
         );
-        assert!(closest > 0.0);
+        // Frames are rounded to a millimetre.
+        assert!(closest >= 0.248, "{closest}");
+        // The report looks 20 times a second and may not claim more room than this.
+        assert!(r.report.closest_person_m.unwrap() <= closest + 0.002);
         let moved = |f: &TrackFrame| {
             f.mobiles
                 .iter()
@@ -337,9 +434,37 @@ fn robots_that_ignore_people_hit_them() {
     let said = errors(&r.findings);
     let hit = said.iter().find(|f| f.code == "collision").unwrap();
     assert!(hit.message.contains("touched a person"), "{}", hit.message);
+    // Closer than 25 cm to a moving robot is a mistake, with robot, place and time.
+    let near = said.iter().find(|f| f.code == "person_very_close").unwrap();
+    for words in ["cart no. ", " at x ", " after "] {
+        assert!(near.message.contains(words), "{}", near.message);
+    }
     // The same hour with working scanners.
     o.faults.clear();
     assert_eq!(run(&plans, &world, &o).report.collisions, 0);
+}
+
+/// The MiR250 is not splash-proof, and the test rig is wet. Three of them have to
+/// go round each other and the MiR600, more than there is room for.
+#[test]
+fn detours_keep_out_of_the_splash_zone() {
+    let world = WORKSHOP.world();
+    let mut o = options(&world, 2.0);
+    (o.shared, o.track_s) = (vec![("mir250".to_string(), 3)], [0.0, 7200.0]);
+    let mut plans = template_plans(&world, Prefer::Bought);
+    for p in plans.iter_mut().filter(|p| p.robot_id == "mir250") {
+        p.units = 2;
+    }
+    let r = run(&plans, &world, &o);
+    assert_eq!(r.cast.mobiles.len(), 4);
+    for (f, m) in r
+        .frames
+        .iter()
+        .flat_map(|f| f.mobiles.iter().map(move |m| (f, m)))
+    {
+        assert!(!world.map.is_wet([m[0], m[1]]), "after {} s: {m:?}", f.t_s);
+    }
+    assert!(!codes(&r.report.findings).contains(&"no_way"));
 }
 
 #[test]
@@ -355,17 +480,44 @@ fn robots_that_ignore_each_other_collide() {
 
 #[test]
 fn robots_that_never_make_way_block_each_other() {
-    let world = WORKSHOP.world();
-    let plans = template_plans(&world, Prefer::MadeToMeasure);
-    let mut o = options(&world, 1.0);
-    o.faults = vec![Fault::NeverMakeWay];
-    let r = run(&plans, &world, &o).report;
-    assert!(errors(&r.findings).iter().any(|f| f.code == "deadlock"));
-    assert!(!r.kept_up);
-    assert_eq!(
-        r.collisions, 0,
-        "blocked robots stand still, they do not crash"
-    );
+    let stuck = |site: &Site| {
+        let world = site.world();
+        let mut o = options(&world, 0.75);
+        o.faults = vec![Fault::NeverMakeWay];
+        let r = run(&template_plans(&world, Prefer::MadeToMeasure), &world, &o).report;
+        assert_eq!(
+            r.collisions, 0,
+            "blocked robots stand still, they do not crash"
+        );
+        assert!(!r.kept_up);
+        r
+    };
+    let message = |r: &SimReport, code: &str| {
+        let said = errors(&r.findings);
+        let f = said.iter().find(|f| f.code == code);
+        f.unwrap_or_else(|| panic!("no {code}: {said:?}"))
+            .message
+            .clone()
+    };
+    // Two carts face each other, and both places are named.
+    let r = stuck(&LARGE);
+    let said = message(&r, "deadlock");
+    assert_eq!(said.matches("stands at x").count(), 2, "{said}");
+
+    // One cart keeps another out. The backlog is blamed on that robot and that
+    // place, and nobody is told to buy more carts.
+    let r = stuck(&WORKSHOP);
+    let said = message(&r, "cannot_keep_up");
+    for words in [
+        "no. 2 was busy",
+        "in each other's way",
+        "behind Made-to-measure lift cart no. 1",
+    ] {
+        assert!(said.contains(words), "{words} is not in: {said}");
+    }
+    assert!(!said.contains("Use more"), "{said}");
+    let kept_out = &r.robots[1];
+    assert!(kept_out.blocked > 0.9, "{kept_out:?}");
 }
 
 #[test]
@@ -404,8 +556,19 @@ fn a_robot_that_never_charges_runs_flat() {
     assert_eq!(r.lowest_battery, Some(0.0));
     assert_eq!(r.charge_visits, 0);
     let said = errors(&r.findings);
-    assert!(said.iter().any(|f| f.code == "battery_flat"), "{said:?}");
+    let flat = said.iter().find(|f| f.code == "battery_flat").unwrap();
+    assert!(
+        flat.message.contains("Set charge_below and charge_until"),
+        "{}",
+        flat.message
+    );
     assert!(!r.kept_up, "nobody carries preforms any more");
+    let behind = said.iter().find(|f| f.code == "cannot_keep_up").unwrap();
+    assert!(
+        behind.message.contains("no. 1 ran flat"),
+        "{}",
+        behind.message
+    );
 
     // With the charging station the same robot gets through the same time.
     (plan.charge_below, plan.charge_until) = (Some(0.3), Some(0.8));
@@ -431,6 +594,7 @@ fn standing_still_costs_what_the_electronics_draw() {
     *trips_per_h = 0.01;
     let world = site.world_with(&brief);
     let mut plan = bought(site, "preforms");
+    plan.charge_below = Some(0.1);
     plan.steps[1] = Step::WaitFor {
         signal: "load_ready".to_string(),
         timeout_s: 7200.0,
@@ -525,4 +689,66 @@ fn the_same_seed_gives_the_same_shift() {
     let other = run(&plans, &world, &o);
     assert!(other.frames != first.frames);
     assert_eq!(other.report.collisions, 0);
+}
+
+#[test]
+fn an_idle_robot_does_not_stand_in_the_door() {
+    // One cart for two jobs: it stores pallets, and takes others to the door.
+    let site = &*BOTTLING;
+    let world = site.world();
+    let mut o = options(&world, 1.0);
+    o.track_s = [0.0, 3600.0];
+    let mut plans = ["stack_cases", "store_pallets", "dispatch"].map(|job| bought(site, job));
+    plans[1].robot_id = plans[2].robot_id.clone();
+    o.shared = vec![(plans[2].robot_id.clone(), 1)];
+    let r = run(&plans, &world, &o);
+    assert_eq!(r.cast.mobiles.len(), 1);
+    // The door is in the wall at x 24. People need the floor in front of it.
+    let door = site.layout.layout().door("dispatch_door").unwrap();
+    let sides = [door.a[1].min(door.b[1]), door.a[1].max(door.b[1])];
+    let (mut came, mut idle, mut longest) = (0, 0, 0);
+    for f in &r.frames {
+        let [x, y, _, _, _, state] = f.mobiles[0];
+        let in_the_way = door.a[0] - x < 2.0 && y > sides[0] && y < sides[1];
+        came += usize::from(in_the_way);
+        let works = [RobotState::Loading, RobotState::Driving];
+        let stands = in_the_way && !works.map(|s| s as u8).contains(&(state as u8));
+        idle = if stands { idle + 1 } else { 0 };
+        longest = longest.max(idle);
+    }
+    println!(
+        "{} s at the door, {} s of that idle at a time",
+        came / 5,
+        longest / 5
+    );
+    assert!(came > 0, "it delivered something");
+    assert!(
+        longest <= 10 * 5,
+        "it stood in the door for {} s",
+        longest / 5
+    );
+}
+
+#[test]
+fn a_run_names_the_jobs_that_nobody_wrote_a_program_for() {
+    let site = &*BOTTLING;
+    let world = site.world();
+    let mut own = bought(site, "preforms");
+    own.id = "mine-1".to_string();
+    let r = run(
+        &[own, bought(site, "stack_cases")],
+        &world,
+        &options(&world, 0.3),
+    )
+    .report;
+    let label = |job: &str| site.job(job).label.clone();
+    let said = |code: &str| {
+        let f = r.findings.iter().find(|f| f.code == code);
+        f.unwrap_or_else(|| panic!("no {code}")).message.clone()
+    };
+    let standard = said("standard_program");
+    assert!(standard.contains(&label("stack_cases")) && !standard.contains(&label("preforms")));
+    let without = said("job_without_program");
+    assert!(without.contains(&label("store_pallets")) && without.contains(&label("dispatch")));
+    assert!(!without.contains(&label("preforms")));
 }

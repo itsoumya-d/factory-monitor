@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use robot_programs::author::{Prefer, template_plans};
+use robot_programs::author::{Prefer, template_plan, template_plans};
 use robot_programs::check::{check, has_errors};
 use robot_programs::types::{Plan, Severity, Step};
 
@@ -38,11 +38,9 @@ fn the_plain_programs_have_no_mistakes() {
             assert!(plans.len() >= 4);
             for p in plans {
                 let found = check(&p, &world);
-                // A robot without a charging station is worth a word, not a stop.
-                assert!(
-                    codes(&found).iter().all(|c| *c == "no_charger"),
-                    "{found:?}"
-                );
+                // What the owner has to know or to put up is a word, not a stop.
+                let told = ["no_charger", "needs_stand", "arm_needs_guard"];
+                assert!(codes(&found).iter().all(|c| told.contains(c)), "{found:?}");
                 assert!(!has_errors(&found));
             }
         }
@@ -167,6 +165,12 @@ fn mistakes_of_mobile_robots_are_caught() {
         p.robot_id = "mir600".to_string()
     });
 
+    // A wait that runs out would start the round again, with the load on board.
+    let said = breaks(site, &good, "wait_with_load", |p| {
+        p.steps.insert(3, wait_for("load_ready"))
+    });
+    assert!(said.contains("start again"), "{said}");
+
     // Without a wait nothing is wrong yet, but it may drive off empty.
     let mut hasty = good.clone();
     hasty.steps.remove(1);
@@ -174,6 +178,133 @@ fn mistakes_of_mobile_robots_are_caught() {
     assert_eq!(codes(&found), ["no_wait_before_load"]);
     assert_eq!(found[0].severity, Severity::Warning);
     assert_eq!(found[0].step, Some(1));
+}
+
+#[test]
+fn robots_keep_away_from_emergency_exits_and_wait_in_no_door() {
+    let site = &*BOTTLING;
+    let good = bought(site, "dispatch");
+    assert_eq!(good.steps[3], go("dispatch_door"));
+    let said = breaks(site, &good, "blocks_exit", |p| {
+        p.steps.push(go("exit_south"))
+    });
+    assert!(said.contains("exit_south is an emergency exit"), "{said}");
+
+    // Its own door is fine for unloading, and for nothing else.
+    let said = breaks(site, &good, "blocks_exit", |p| {
+        p.steps.push(Step::Wait { seconds: 60.0 })
+    });
+    assert!(said.contains("dispatch_door"), "{said}");
+    breaks(site, &good, "blocks_exit", |p| {
+        // The round begins where the last one ended: in the door.
+        p.steps.swap(0, 1)
+    });
+
+    // Nobody has named the doors of a fresh scan yet, so all of them are exits. The
+    // door of the job is still allowed.
+    let mut layout = site.layout.layout().clone();
+    for d in &mut layout.doors {
+        d.is_exit = true;
+    }
+    let scene = site_scan::scene::preset("bottling_plant").unwrap();
+    let layout = site_scan::scene::confirm_simulated(layout, &scene).unwrap();
+    let world = robot_programs::World::new(&layout, &site.brief, &site.proposal, &site.robots);
+    assert!(!has_errors(&check(&good, &world)));
+
+    // Goods that come in through a door: the robot waits before it drives up.
+    let mut brief = site.brief.clone();
+    let job = brief.jobs.iter_mut().find(|j| j.id == "dispatch").unwrap();
+    let robot_planner::types::JobKind::Move { from, to, .. } = &mut job.kind else {
+        panic!()
+    };
+    std::mem::swap(from, to);
+    let world = site.world_with(&brief);
+    let plan = template_plan(&world, "dispatch", Prefer::Bought).unwrap();
+    assert_eq!(plan.steps[1], go("dispatch_door"));
+    assert!(
+        !has_errors(&check(&plan, &world)),
+        "{:?}",
+        check(&plan, &world)
+    );
+}
+
+#[test]
+fn a_load_that_needs_a_stand_is_told_for_bought_and_made_robots() {
+    let told = |site: &Site, plan: Plan| {
+        let found = check(&plan, &site.world());
+        let stand = found.iter().find(|f| f.code == "needs_stand");
+        stand.map(|f| f.message.clone())
+    };
+    // The cart is 0.28 m high and needs 2 cm more to drive in.
+    let said = told(&BOTTLING, concept(&BOTTLING, "store_pallets")).unwrap();
+    assert!(
+        said.contains("0.30 m") && said.contains("both ends"),
+        "{said}"
+    );
+    assert!(said.contains("An arm stacks this pallet"), "{said}");
+    // The MiR600 is 0.322 m high.
+    let said = told(&WORKSHOP, bought(&WORKSHOP, "ship")).unwrap();
+    assert!(said.contains("0.34 m"), "{said}");
+    // A truck with forks takes pallets off the floor, and a kit is no pallet.
+    assert_eq!(told(&BOTTLING, bought(&BOTTLING, "store_pallets")), None);
+    assert_eq!(told(&WORKSHOP, concept(&WORKSHOP, "kits")), None);
+}
+
+#[test]
+fn an_arm_that_is_too_slow_beside_people_says_so_with_both_times() {
+    let site = &*BOTTLING;
+    for plan in [bought(site, "stack_cases"), concept(site, "stack_cases")] {
+        let found = check(&plan, &site.world());
+        let slow = found.iter().find(|f| f.code == "arm_needs_guard").unwrap();
+        // Five cases a minute.
+        assert!(
+            slow.message.contains("One comes every 12 s"),
+            "{}",
+            slow.message
+        );
+        let at = slow.message.find("takes about ").unwrap() + 12;
+        let takes: f64 = slow.message[at..]
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // It carries a case more than 1 m there and comes back, so at 0.25 m/s that
+        // is more than 8 s before it has lifted anything.
+        assert!((15.0..60.0).contains(&takes), "{takes}");
+    }
+    // Where nobody walks there is nothing to say.
+    let mut brief = site.brief.clone();
+    brief.people_share_aisles = false;
+    let found = check(&concept(site, "stack_cases"), &site.world_with(&brief));
+    assert!(!codes(&found).contains(&"arm_needs_guard"));
+}
+
+#[test]
+fn a_missing_charger_is_told_with_the_real_reason() {
+    // The workshop has no wall where a MiR600 could turn in front of a charger.
+    let ship = bought(&WORKSHOP, "ship");
+    assert_eq!(ship.robot_id, "mir600");
+    let found = check(&ship, &WORKSHOP.world());
+    let said = &found
+        .iter()
+        .find(|f| f.code == "no_charger")
+        .unwrap()
+        .message;
+    assert!(said.contains("to turn in front of a charger"), "{said}");
+    let said = breaks(&WORKSHOP, &ship, "no_charger", |p| {
+        (p.charge_below, p.charge_until) = (Some(0.3), Some(0.8));
+    });
+    assert!(said.contains("to turn in front of a charger"), "{said}");
+    assert!(said.contains("Leave out charge_below"), "{said}");
+    // Nobody looked for a place for a robot that the planner did not suggest.
+    let said = breaks(
+        &BOTTLING,
+        &bought(&BOTTLING, "preforms"),
+        "no_charger",
+        |p| p.robot_id = "mir600".to_string(),
+    );
+    assert!(said.contains("only for the robots it suggests"), "{said}");
 }
 
 #[test]
@@ -253,10 +384,29 @@ fn mistakes_of_arms_are_caught() {
     breaks(site, &good, "out_of_reach", |p| {
         p.steps[1] = pick(from, f64::NAN)
     });
-    let said = breaks(site, &good, "wrong_height", |p| {
-        p.steps[1] = pick(from, height_m - 0.1)
+    for (off, says) in [
+        (-0.1, "press into the goods"),
+        // 3 cm too low once passed.
+        (-0.03, "press into the goods"),
+        (-0.006, "press into the goods"),
+        (0.012, "hold nothing"),
+    ] {
+        let said = breaks(site, &good, "wrong_height", |p| {
+            p.steps[1] = pick(from, height_m + off)
+        });
+        assert!(
+            said.contains(says) && said.contains(&format!("Use {height_m:.3}")),
+            "{off}: {said}"
+        );
+    }
+    for off in [-0.005, 0.0, 0.009] {
+        let mut near = good.clone();
+        near.steps[1] = pick(from, height_m + off);
+        assert!(!has_errors(&check(&near, &site.world())), "{off}");
+    }
+    breaks(site, &good, "wait_with_load", |p| {
+        p.steps.insert(2, wait_for("case_ready"))
     });
-    assert!(said.contains(&format!("use {height_m:.2}")), "{said}");
     breaks(site, &good, "wrong_station", |p| {
         p.steps[1] = pick("labeller", height_m)
     });
@@ -291,13 +441,12 @@ fn mistakes_of_arms_are_caught() {
 
     let mut odd = good.clone();
     (odd.charge_below, odd.charge_until) = (Some(0.3), Some(0.8));
-    assert_eq!(codes(&check(&odd, &site.world())), ["arm_has_no_battery"]);
+    let found = check(&odd, &site.world());
+    assert_eq!(codes(&found), ["arm_has_no_battery", "arm_needs_guard"]);
     let mut hasty = good;
     hasty.steps.remove(0);
-    assert_eq!(
-        codes(&check(&hasty, &site.world())),
-        ["no_wait_before_pick"]
-    );
+    let found = check(&hasty, &site.world());
+    assert_eq!(codes(&found), ["no_wait_before_pick", "arm_needs_guard"]);
 
     let tend = bought(&WORKSHOP, "leak_test");
     breaks(&WORKSHOP, &tend, "no_place_for_arm", |p| {

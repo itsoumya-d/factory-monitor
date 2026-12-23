@@ -358,6 +358,7 @@ fn cart(narrowest_m: f64, people: bool, load: Load) -> CartTask {
         one_way_m: 25.0,
         trips_per_h: 5.0,
         shift_h: 8.0,
+        battery_h: None,
         work_heights_m: None,
     }
 }

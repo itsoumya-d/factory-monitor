@@ -8,11 +8,12 @@ use std::fmt;
 use std::fmt::Write as _;
 
 use robot_planner::physics::LOAD_S;
-use robot_planner::types::JobKind;
+use robot_planner::types::{Job, JobKind};
 
 use crate::briefing::{briefing, no_program};
 use crate::check::{
-    CASE_READY, LOAD_READY, PALLET_FULL, check, good_timeout_s, grip_height_m, has_errors,
+    CASE_READY, LOAD_READY, PALLET_FULL, charge_levels, check, good_timeout_s, grip_height_m,
+    has_errors,
 };
 use crate::context::{TRAY, World};
 use crate::sim::{SimOptions, TOO_SHORT, simulate};
@@ -33,18 +34,22 @@ pub enum Prefer {
 /// The plain program for a job, straight from the proposal. `None` when the job
 /// has no robot.
 pub fn template_plan(world: &World, job_id: &str, prefer: Prefer) -> Option<Plan> {
-    let job = world.job(job_id)?;
     let a = world.assignment(job_id)?;
     let concept = a.concept.as_ref().map(|c| c.id.clone());
     let robot_id = match prefer {
         Prefer::Bought => a.chosen.clone().or(concept),
         Prefer::MadeToMeasure => concept.or_else(|| a.chosen.clone()),
     }?;
-    let has_charger = world
-        .proposal
-        .chargers
-        .iter()
-        .any(|c| c.serves.contains(&robot_id));
+    template_for(world, world.job(job_id)?, &robot_id)
+}
+
+/// Id of the plain program for a job.
+pub(crate) fn template_id(job_id: &str) -> String {
+    format!("{job_id}-template")
+}
+
+/// The plain program for a job with this robot.
+pub(crate) fn template_for(world: &World, job: &Job, robot_id: &str) -> Option<Plan> {
     let wait = |signal: &str| Step::WaitFor {
         signal: signal.to_string(),
         timeout_s: good_timeout_s(job),
@@ -61,9 +66,15 @@ pub fn template_plan(world: &World, job_id: &str, prefer: Prefer) -> Option<Plan
                 LOAD_READY
             };
             let seconds = LOAD_S.value;
+            // Nobody waits in a door, so there it waits before it drives up.
+            let [first, second] = if world.is_door(from) {
+                [wait(signal), go(from)]
+            } else {
+                [go(from), wait(signal)]
+            };
             vec![
-                go(from),
-                wait(signal),
+                first,
+                second,
                 Step::Load { seconds },
                 go(to),
                 Step::Unload { seconds },
@@ -74,7 +85,7 @@ pub fn template_plan(world: &World, job_id: &str, prefer: Prefer) -> Option<Plan
             pallet_station,
             ..
         } => {
-            let arm = world.arm(job, &robot_id)?;
+            let arm = world.arm(job, robot_id)?;
             vec![
                 wait(CASE_READY),
                 Step::Pick {
@@ -87,7 +98,7 @@ pub fn template_plan(world: &World, job_id: &str, prefer: Prefer) -> Option<Plan
             ]
         }
         JobKind::Tend { station, .. } => {
-            let arm = world.arm(job, &robot_id)?;
+            let arm = world.arm(job, robot_id)?;
             let (machine, tray) = (
                 grip_height_m(&arm, job, station)?,
                 grip_height_m(&arm, job, TRAY)?,
@@ -111,15 +122,17 @@ pub fn template_plan(world: &World, job_id: &str, prefer: Prefer) -> Option<Plan
         _ => return None,
     };
     let mobile = matches!(job.kind, JobKind::Move { .. });
-    let charges = mobile && has_charger;
+    let charges = mobile && world.no_charger(robot_id).is_none();
+    let levels = world.mobile(job, robot_id).filter(|_| charges);
+    let levels = levels.map(|unit| charge_levels(job, &unit));
     Some(Plan {
-        id: format!("{job_id}-template"),
-        job_id: job_id.to_string(),
-        robot_id,
-        units: a.units.max(1),
+        id: template_id(&job.id),
+        job_id: job.id.clone(),
+        robot_id: robot_id.to_string(),
+        units: world.units(job, robot_id),
         steps,
-        charge_below: charges.then_some(0.3),
-        charge_until: charges.then_some(0.8),
+        charge_below: levels.map(|l| l[0]),
+        charge_until: levels.map(|l| l[1]),
     })
 }
 
@@ -312,7 +325,9 @@ fn try_out(
         all.extend(others.iter().map(|p| (*p).clone()));
         match simulate(&all, world, options) {
             Ok(run) => {
-                findings.extend(run.report.findings.iter().cloned());
+                let new = |f: &&Finding| !findings.contains(f);
+                let more: Vec<Finding> = run.report.findings.iter().filter(new).cloned().collect();
+                findings.extend(more);
                 report = Some(run.report);
             }
             Err(e) => findings.push(error("cannot_start", e.to_string())),

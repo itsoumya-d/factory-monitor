@@ -70,11 +70,8 @@ fn the_examples_are_good_programs_once_the_names_are_right() {
             text = text.replace(theirs, ours);
         }
         let plan = plan_from_json(&text).unwrap();
-        assert!(
-            check(&plan, &world).is_empty(),
-            "{:?}",
-            check(&plan, &world)
-        );
+        let found = check(&plan, &world);
+        assert!(errors(&found).is_empty(), "{found:?}");
     }
 }
 
@@ -119,9 +116,13 @@ impl PlanAuthor for OnlyReads {
             let from = quoted_after(brief, "Carry a load from");
             let to = quoted_after(brief, &format!("Carry a load from \"{from}\" to"));
             let charging = if robot.contains("charge_below and charge_until are needed") {
-                r#", "charge_below": 0.3, "charge_until": 0.8"#
+                format!(
+                    r#", "charge_below": {}, "charge_until": {}"#,
+                    number_after(robot, "Good values: charge_below"),
+                    number_after(robot, ", charge_until")
+                )
             } else {
-                ""
+                String::new()
             };
             (
                 format!(
@@ -137,7 +138,7 @@ impl PlanAuthor for OnlyReads {
                 format!(
                     r#"{wait}, {{"do": "pick", "station": "{from}", "height_m": {height}}}, {{"do": "place_on_pallet", "station": "{to}"}}"#
                 ),
-                "",
+                String::new(),
             )
         } else {
             let m = quoted_after(brief, "Load and unload the machine");
@@ -147,7 +148,7 @@ impl PlanAuthor for OnlyReads {
                 format!(
                     r#"{wait}, {{"do": "pick", "station": "{m}", "height_m": {high}}}, {{"do": "place_at", "station": "tray", "height_m": {tray}}}, {{"do": "pick", "station": "tray", "height_m": {tray}}}, {{"do": "place_at", "station": "{m}", "height_m": {high}}}"#
                 ),
-                "",
+                String::new(),
             )
         };
         let text = format!(
@@ -176,11 +177,8 @@ fn the_briefing_alone_is_enough_to_write_every_program() {
     let world = LARGE.world();
     for p in template_plans(&world, Prefer::Bought) {
         let plan = OnlyReads.draft(&briefing(&world, &p.job_id), &[]).unwrap();
-        assert!(
-            check(&plan, &world).is_empty(),
-            "{:?}",
-            check(&plan, &world)
-        );
+        let found = check(&plan, &world);
+        assert!(errors(&found).is_empty(), "{found:?}");
     }
 }
 
@@ -231,6 +229,44 @@ fn the_briefing_names_everything_and_keeps_names_harmless() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn the_briefing_says_what_keeps_people_safe_and_what_the_owner_has_to_put_up() {
+    let world = BOTTLING.world();
+    let text = briefing(&world, "store_pallets");
+    let line = |words: &str| {
+        let mut lines = text.lines();
+        lines
+            .find(|l| l.contains(words))
+            .unwrap_or_else(|| panic!("no {words:?}"))
+    };
+    assert!(line("\"exit_south\"").contains("emergency exit"));
+    assert!(!line("\"dispatch_door\"").contains("emergency exit"));
+    line("Never go_to an emergency exit");
+    line("Never use wait or wait_for while the robot stands at a door");
+    line("Steps are counted from 0");
+    line("starts again from step 0");
+    // The bought truck lifts pallets off the floor. The cart needs a stand.
+    let (truck, cart) = text
+        .split_once("robot_id: \"concept-store_pallets\"")
+        .unwrap();
+    assert!(!truck.contains("a stand at both ends"));
+    assert!(cart.contains("a stand at both ends") && cart.contains("0.30 m"));
+
+    let arm = briefing(&world, "stack_cases");
+    assert!(arm.contains("0.25 m/s at most") && arm.contains("More than 5 mm too low"));
+    // Without a charger it says why, and tells to leave the levels out.
+    let ship = briefing(&WORKSHOP.world(), "ship");
+    let none = ship
+        .lines()
+        .find(|l| l.contains("no charging station"))
+        .unwrap();
+    assert!(none.contains("to turn in front of a charger"), "{none}");
+    assert!(
+        none.contains("Leave out charge_below and charge_until"),
+        "{none}"
+    );
 }
 
 /// Starts with four mistakes and mends only what the feedback names.
@@ -464,9 +500,12 @@ fn only_a_clean_program_is_read() {
         good[..60].to_string(),
         String::new(),
     ];
-    for text in spoilt {
-        let e = plan_from_json(&text).unwrap_err();
-        assert!(matches!(e, PlanJsonError::Invalid { .. }), "{text}");
+    // The first six are good JSON, and what is wrong is a field.
+    for (i, text) in spoilt.iter().enumerate() {
+        let e = plan_from_json(text).unwrap_err();
+        let is_json = matches!(e, PlanJsonError::WrongFields { .. });
+        assert_eq!(is_json, i < 6, "{text}: {e}");
+        assert_eq!(e.to_string().contains("not JSON"), i >= 6, "{text}: {e}");
     }
     let e = plan_from_json(&good.replace("fly", "").replace("go_to", "fly_to")).unwrap_err();
     assert!(e.to_string().contains("fly_to"), "{e}");
@@ -476,5 +515,133 @@ fn only_a_clean_program_is_read() {
         Err(PlanJsonError::TooLong {
             bytes: LONGEST_TEXT + 1
         })
+    );
+}
+
+#[test]
+fn a_wrong_field_is_named_with_its_step() {
+    let good = r#"{"id":"a","job_id":"b","robot_id":"c","units":1,"steps":[{"do":"go_to","station":"x"},{"do":"load","seconds":45},{"do":"wait_for","signal":"load_ready","timeout_s":60}]}"#;
+    plan_from_json(good).unwrap();
+    let cases = [
+        (
+            r#""units":1,"#,
+            "",
+            None,
+            vec!["\"units\" is missing", "whole number"],
+        ),
+        (
+            r#""units":1"#,
+            r#""units":1.5"#,
+            None,
+            vec!["\"units\" is 1.5"],
+        ),
+        (
+            r#""units":1"#,
+            r#""units":-1"#,
+            None,
+            vec!["\"units\" is -1"],
+        ),
+        (
+            r#""units":1"#,
+            r#""units":1,"speed":9"#,
+            None,
+            vec!["no field \"speed\"", "charge_below"],
+        ),
+        (
+            r#""seconds":45"#,
+            r#""time":45"#,
+            Some(1),
+            vec!["\"seconds\" of \"load\" is missing"],
+        ),
+        (
+            r#""seconds":45"#,
+            r#""seconds":"45""#,
+            Some(1),
+            vec!["\"seconds\" of \"load\" is \"45\"", "a number"],
+        ),
+        (
+            r#","timeout_s":60"#,
+            "",
+            Some(2),
+            vec!["\"timeout_s\" of \"wait_for\" is missing"],
+        ),
+        (
+            r#""station":"x""#,
+            r#""station":"x","speed":1"#,
+            Some(0),
+            vec!["no field \"speed\" of \"go_to\"", "max_speed_m_s"],
+        ),
+        (
+            "go_to",
+            "fly_to",
+            Some(0),
+            vec!["no step \"fly_to\"", "go_to, load"],
+        ),
+        (r#""do":"load","#, "", Some(1), vec!["\"do\" is missing"]),
+    ];
+    for (find, put, at, says) in cases {
+        assert!(good.contains(find), "{find}");
+        let e = plan_from_json(&good.replacen(find, put, 1)).unwrap_err();
+        let PlanJsonError::WrongFields { step, .. } = &e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(*step, at, "{e}");
+        let said = e.to_string();
+        assert!(
+            !said.contains("not JSON") && !said.contains("column"),
+            "{said}"
+        );
+        for words in says {
+            assert!(said.contains(words), "{words} is not in: {said}");
+        }
+    }
+    let said = plan_from_json("[1, 2]").unwrap_err().to_string();
+    assert!(said.contains("one object in curly brackets"), "{said}");
+}
+
+/// The words for a mistake come from a list of fields. It must know every field that
+/// the strict reader knows, or it would call a good one wrong.
+#[test]
+fn the_list_of_fields_matches_the_program() {
+    let station = || "x".to_string();
+    let steps = vec![
+        Step::GoTo {
+            station: station(),
+            max_speed_m_s: Some(0.5),
+        },
+        Step::Load { seconds: 45.0 },
+        Step::Unload { seconds: 45.0 },
+        Step::Pick {
+            station: station(),
+            height_m: 1.0,
+        },
+        Step::PlaceOnPallet { station: station() },
+        Step::PlaceAt {
+            station: station(),
+            height_m: 1.0,
+        },
+        Step::WaitFor {
+            signal: station(),
+            timeout_s: 1.0,
+        },
+        Step::Wait { seconds: 1.0 },
+    ];
+    let plan = Plan {
+        id: station(),
+        job_id: station(),
+        robot_id: station(),
+        units: 1,
+        charge_below: Some(0.3),
+        charge_until: Some(0.8),
+        steps,
+    };
+    // One spoilt step at the end: the message is about that one and no other.
+    let mut all = serde_json::to_value(&plan).unwrap();
+    let steps = all["steps"].as_array_mut().unwrap();
+    steps.push(serde_json::json!({ "do": "dance" }));
+    let e = plan_from_json(&all.to_string()).unwrap_err();
+    assert!(
+        matches!(e, PlanJsonError::WrongFields { step: Some(8), .. }),
+        "{e}"
     );
 }

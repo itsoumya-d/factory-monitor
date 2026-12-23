@@ -7,9 +7,10 @@ use robot_planner::column_arm::gripper_mass_kg;
 use robot_planner::fit::{LaneNeed, lane_need};
 use robot_planner::fleet::units_needed;
 use robot_planner::kinematics::{ToolPose, to_base};
-use robot_planner::lift_cart::{cart_width_needs_m, top_speed_m_s};
+use robot_planner::lift_cart::{BY_HAND_KG, concept_lane_need, stand_height_m, top_speed_m_s};
 use robot_planner::physics::{ARM_CYCLE_S, BIG_ARM_CYCLE_S, SHARED_SPEED_M_S};
-use robot_planner::route::{Passage, RouteError, RouteMap};
+pub(crate) use robot_planner::route::SHARP_RAD;
+use robot_planner::route::{DOOR_FREE_M, Passage, RouteError, RouteMap};
 use robot_planner::types::{
     Assignment, Candidate, Job, JobKind, Load, Proposal, RobotConcept, RobotSpec, Route, SiteBrief,
     Verdict,
@@ -26,10 +27,6 @@ pub(crate) type P2 = [f64; 2];
 pub const TRAY: &str = "tray";
 /// Charger power when nobody gives one, watts. The planner assumes the same.
 const USUAL_CHARGER_W: f64 = 1500.0;
-/// Bends sharper than this are taken standing still, radians.
-pub(crate) const SHARP_RAD: f64 = 0.35;
-/// Space left between the nose of a docked robot and the station, metres.
-const DOCK_GAP_M: f64 = 0.05;
 
 /// Everything a program is checked and simulated against.
 pub struct World<'a> {
@@ -39,6 +36,9 @@ pub struct World<'a> {
     pub robots: &'a [RobotSpec],
     /// The confirmed floor with the feet of all arms standing on it.
     pub map: RouteMap,
+    /// The route of each carrying job as the planner laid it out, and what its robot
+    /// needs of a lane.
+    stops: Vec<(&'a Route, Passage)>,
 }
 
 /// A robot a program can be written for.
@@ -72,6 +72,9 @@ pub struct Mobile {
     pub charge_w: f64,
     /// Draw on this job as the planner worked it out, watts.
     pub average_w: f64,
+    /// It drives in under the load, so the load has to wait on a stand at both ends.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub needs_stand: bool,
 }
 
 /// A fixed arm with the points of one job.
@@ -138,23 +141,22 @@ impl Mobile {
         self.loaded_m[0].hypot(self.loaded_m[1]) / 2.0
     }
 
-    /// Lane widths to try, the comfortable one first.
-    fn widths(&self) -> Vec<f64> {
-        let mut out = vec![self.lane.open_m];
-        if let Some(slow) = self.lane.slow_m {
-            // Room to turn on the spot is worth looking for before squeezing.
-            out.extend([2.0 * self.sweep_m() + 0.05, slow]);
-            out.retain(|w| *w >= slow && *w <= self.lane.open_m);
-        }
-        out
+    /// What the owner has to put up when the robot drives in under its load.
+    pub(crate) fn stand(&self) -> Option<String> {
+        let high = match self.height_m {
+            Some(h) => format!("at least {:.2} m above the floor", stand_height_m(h)),
+            None => "higher than the robot, whose maker gives no height".to_string(),
+        };
+        self.needs_stand.then(|| {
+            format!(
+                "The robot drives in under the load. So the load has to stand on a stand at both ends, with its underside {high}."
+            )
+        })
     }
 
-    fn passage(&self, width_m: f64) -> Passage {
-        Passage {
-            width_m,
-            body_m: self.lane.body_m,
-            avoid_wet: self.dry_only,
-        }
+    /// Lanes to look for, the comfortable one first.
+    fn passages(&self) -> Vec<Passage> {
+        self.lane.passages(self.loaded_m[0], self.dry_only)
     }
 }
 
@@ -165,13 +167,21 @@ impl<'a> World<'a> {
         proposal: &'a Proposal,
         robots: &'a [RobotSpec],
     ) -> Self {
-        Self {
+        let mut world = Self {
             map: RouteMap::for_proposal(layout, proposal),
             layout,
             brief,
             proposal,
             robots,
-        }
+            stops: Vec::new(),
+        };
+        let stops = proposal.assignments.iter().filter_map(|a| {
+            let concept = a.concept.as_ref().map(|c| c.id.as_str());
+            let unit = world.mobile(world.job(&a.job_id)?, a.chosen.as_deref().or(concept)?)?;
+            Some((a.route.as_ref()?, unit.passages().into_iter().next()?))
+        });
+        world.stops = stops.collect();
+        world
     }
 
     pub fn job(&self, id: &str) -> Option<&'a Job> {
@@ -215,6 +225,56 @@ impl<'a> World<'a> {
         l.station(id).is_some() || l.door(id).is_some()
     }
 
+    pub(crate) fn is_door(&self, id: &str) -> bool {
+        self.layout.layout().door(id).is_some()
+    }
+
+    pub(crate) fn is_exit(&self, id: &str) -> bool {
+        self.layout.layout().door(id).is_some_and(|d| d.is_exit)
+    }
+
+    /// How many of a robot the planner thinks a job needs.
+    pub(crate) fn units(&self, job: &Job, robot_id: &str) -> u32 {
+        let Some(a) = self.assignment(&job.id) else {
+            return 1;
+        };
+        let is_concept = a.concept.as_ref().is_some_and(|c| c.id == robot_id);
+        let units = a.concept_units.filter(|_| is_concept).unwrap_or(a.units);
+        units.max(1)
+    }
+
+    /// Hours a day the site runs.
+    pub(crate) fn day_h(&self) -> f64 {
+        let shift_h = self.brief.shift_h;
+        (shift_h * self.brief.shifts_per_day.max(1.0)).clamp(0.0, 24.0)
+    }
+
+    /// Why a mobile robot has no charging station, in one or two sentences. `None`
+    /// when it has one.
+    pub(crate) fn no_charger(&self, robot_id: &str) -> Option<String> {
+        let p = self.proposal;
+        if p.chargers
+            .iter()
+            .any(|c| c.serves.iter().any(|s| s == robot_id))
+        {
+            return None;
+        }
+        let known = p.no_charger.iter().find(|n| n.robot_id == robot_id);
+        Some(known.map_or_else(
+            || "The planner looks for charging stations only for the robots it suggests, and this is not one of them.".to_string(),
+            |n| format!("{}.", n.why),
+        ))
+    }
+
+    /// Whether something round leaves the way out of every door open.
+    pub(crate) fn keeps_doors_free(&self, p: P2, radius_m: f64) -> bool {
+        let doors = &self.layout.layout().doors;
+        doors.iter().all(|d| {
+            let along = lerp_onto(d.a, d.b, p);
+            dist(along, p) > radius_m + DOOR_FREE_M
+        })
+    }
+
     pub(crate) fn is_pallet_spot(&self, id: &str) -> bool {
         let l = self.layout.layout();
         l.station(id)
@@ -242,21 +302,13 @@ impl<'a> World<'a> {
                 !splash_proof(r.ip_rating.as_deref()),
                 r.max_speed_m_s?,
             ),
-            Robot::Concept(c) => {
-                let [open, slow] = cart_width_needs_m(load);
-                let lane = LaneNeed {
-                    body_m: c.envelope_m[1].max(load.size_m[0].min(load.size_m[1])),
-                    open_m: if people { open } else { slow },
-                    slow_m: Some(slow),
-                };
-                (
-                    [c.envelope_m[0], c.envelope_m[1]],
-                    Some(c.envelope_m[2]),
-                    lane,
-                    false,
-                    top_speed_m_s(c)?,
-                )
-            }
+            Robot::Concept(c) => (
+                [c.envelope_m[0], c.envelope_m[1]],
+                Some(c.envelope_m[2]),
+                concept_lane_need(c, load, people),
+                false,
+                top_speed_m_s(c)?,
+            ),
         };
         let (long, wide) = (
             load.size_m[0].max(load.size_m[1]),
@@ -297,6 +349,11 @@ impl<'a> World<'a> {
             battery_wh,
             charge_w: charge_w.unwrap_or(USUAL_CHARGER_W),
             average_w: planned.map(|e| e.average_power_w).or(own_w).unwrap_or(0.0),
+            needs_stand: load.mass_kg > BY_HAND_KG
+                && match robot {
+                    Robot::Product(r) => matches!(r.class.as_str(), "amr" | "amr_low_cost"),
+                    Robot::Concept(_) => true,
+                },
         })
     }
 
@@ -362,29 +419,36 @@ impl<'a> World<'a> {
     /// Way between two stations or doors that is wide enough for the robot with
     /// its load. The planner's own route is used where there is one.
     pub fn route(&self, m: &Mobile, from: &str, to: &str) -> Result<Route, RouteError> {
-        let mut failed = RouteError::NoWay {
-            from: from.to_string(),
-            to: to.to_string(),
-        };
-        for width in m.widths() {
-            // One direction for both ways, so a robot uses the same side of a
-            // station when it comes and when it goes.
-            let (a, b, turned) = if self.goes(to, from) && !self.goes(from, to) {
-                (to, from, true)
-            } else {
-                (from, to, false)
-            };
-            match self.map.route(a, b, &m.passage(width)) {
-                Ok(mut r) if turned => {
-                    r.points.reverse();
-                    std::mem::swap(&mut r.from, &mut r.to);
-                    return Ok(r);
-                }
-                Ok(r) => return Ok(r),
-                Err(e) => failed = e,
+        // One direction for both ways, so a robot uses the same side of a station
+        // when it comes and when it goes.
+        let turned = self.goes(to, from) && !self.goes(from, to);
+        let (a, b) = if turned { (to, from) } else { (from, to) };
+        let turn = |mut route: Route| {
+            if turned {
+                route.points.reverse();
+                std::mem::swap(&mut route.from, &mut route.to);
             }
+            route
+        };
+        let planned = self.proposal.assignments.iter().find_map(|x| {
+            let is_cart = x.concept.as_ref().is_some_and(|c| c.id == m.robot_id);
+            let is_chosen = x.chosen.as_ref() == Some(&m.robot_id);
+            let cart = x.concept_route.as_ref().filter(|_| is_cart);
+            let route = cart.or(x.route.as_ref().filter(|_| is_chosen))?;
+            ([&route.from, &route.to] == [a, b]).then_some(route)
+        });
+        if let Some(route) = planned {
+            return Ok(turn(route.clone()));
         }
-        Err(failed)
+        // Other jobs have their own places to stop at a station.
+        let others = self
+            .stops
+            .iter()
+            .filter(|(r, _)| [&r.from, &r.to] != [a, b]);
+        let map = others.fold(self.map.clone(), |map, (r, passage)| {
+            map.with_stops_of(r, passage)
+        });
+        map.first_route(a, b, &m.passages()).map(turn)
     }
 
     /// Whether some job carries something this way.
@@ -396,19 +460,8 @@ impl<'a> World<'a> {
 
     /// Way from one point on the floor to another, wide enough all along.
     pub(crate) fn way(&self, m: &Mobile, from: P2, to: P2) -> Option<Vec<P2>> {
-        let half = m.lane.body_m / 2.0 + 0.02;
-        let room = |p: P2| self.map.clearance_at(p);
-        m.widths().into_iter().find_map(|width| {
-            let points = self.map.path(from, to, &m.passage(width))?;
-            let lines = || points.windows(2).map(|w| [w[0], w[1]]);
-            let fits = lines().all(|[a, b]| samples(a, b, 0.05).all(|p| room(p) >= half));
-            // It also has to turn on the spot where the way bends.
-            let turns = points
-                .windows(3)
-                .filter(|w| bend(w[0], w[1], w[2]) > SHARP_RAD)
-                .all(|w| room(w[1]) >= m.sweep_m());
-            (fits && turns).then_some(points)
-        })
+        let mut lanes = m.passages().into_iter();
+        lanes.find_map(|passage| self.map.way(from, to, &passage))
     }
 
     /// Robots that do several jobs between them, as (robot id, number of robots).
@@ -483,7 +536,7 @@ pub(crate) fn stops(plan: &Plan, m: &Mobile, world: &World) -> Result<Vec<Stop>,
             return Err("It never drives from one station to another.".to_string());
         };
         let route = world.route(m, from, to).map_err(|e| e.to_string())?;
-        let dock = Dock::at_end(&route, m).ok_or_else(|| format!("There is no way to {to}."))?;
+        let dock = Dock::at_end(&route).ok_or_else(|| format!("There is no way to {to}."))?;
         let lane = route.points[1..route.points.len() - 1].to_vec();
         stops[*i] = Some((dock, lane));
     }
@@ -491,24 +544,16 @@ pub(crate) fn stops(plan: &Plan, m: &Mobile, world: &World) -> Result<Vec<Stop>,
 }
 
 impl Dock {
-    /// The stop at the end of a route. Only the nose comes near the station, so
-    /// a long robot stops further out than the end of the planner's route.
-    pub(crate) fn at_end(route: &Route, m: &Mobile) -> Option<Self> {
-        let [.., lane, end] = route.points.as_slice() else {
+    /// The stop at the end of a route.
+    pub(crate) fn at_end(route: &Route) -> Option<Self> {
+        let [.., lane, stop] = route.points.as_slice() else {
             return None;
         };
-        let far = dist(*lane, *end);
-        let yaw = (end[1] - lane[1]).atan2(end[0] - lane[0]);
-        let edge = far + (m.lane.body_m / 2.0 + DOCK_GAP_M);
-        let drive_in = (edge - m.loaded_m[0] / 2.0 - DOCK_GAP_M).max(0.0);
         Some(Self {
             station: route.to.clone(),
             lane: *lane,
-            stop: [
-                lane[0] + drive_in * yaw.cos(),
-                lane[1] + drive_in * yaw.sin(),
-            ],
-            yaw,
+            stop: *stop,
+            yaw: (stop[1] - lane[1]).atan2(stop[0] - lane[0]),
         })
     }
 }
@@ -573,6 +618,14 @@ pub(crate) fn dist(a: P2, b: P2) -> f64 {
 
 pub(crate) fn lerp(a: P2, b: P2, t: f64) -> P2 {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+}
+
+/// Point of the line from `a` to `b` nearest to `p`.
+fn lerp_onto(a: P2, b: P2, p: P2) -> P2 {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let along = (p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1];
+    let t = along / (d[0] * d[0] + d[1] * d[1]).max(1e-12);
+    lerp(a, b, t.clamp(0.0, 1.0))
 }
 
 /// Points along a line, ends included, no further apart than `step`.

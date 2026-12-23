@@ -9,12 +9,13 @@ use site_scan::types::StationKind;
 use crate::cell::{ReachNeed, items_per_h, job_item, reach_need};
 use crate::column_arm::gripper_mass_kg;
 use crate::fleet::{delivery_cycle_s, fleet_load, units_needed};
+use crate::kinematics::wrap;
 use crate::lift_cart::SLOW_ZONE_SIDE_M;
 use crate::physics::{
     ARM_AVAILABILITY, ARM_CYCLE_S, ASSUMED, BIG_ARM_CYCLE_S, Constant, FLEET_AVAILABILITY, LOAD_S,
-    PERSON_CLEARANCE_M, SHARED_SPEED_M_S, SLOW_ZONE_M_S, SPEED_SHARE,
+    PERSON_CLEARANCE_M, SHARED_SPEED_M_S, SLOW_ZONE_M_S, SPEED_SHARE, TURN_RAD_S,
 };
-use crate::route::{Passage, RouteError, RouteMap, WET_ZONE_M, dist, distance_to};
+use crate::route::{Passage, RouteError, RouteMap, SHARP_RAD, WET_ZONE_M, dist, distance_to};
 use crate::types::{Candidate, Check, Job, JobKind, Load, RobotSpec, Route, SiteBrief, Verdict};
 
 /// How much longer than the robot a load on top may be.
@@ -189,7 +190,7 @@ fn ip_number(robot: &RobotSpec) -> Option<f64> {
 }
 
 /// Dust digit 5 and water digit 4 are the least for a splash zone.
-fn splash_proof(robot: &RobotSpec) -> Option<bool> {
+pub(crate) fn splash_proof(robot: &RobotSpec) -> Option<bool> {
     ip_number(robot).map(|ip| ip >= 50.0 && ip % 10.0 >= 4.0)
 }
 
@@ -337,6 +338,31 @@ pub struct LaneNeed {
     pub slow_m: Option<f64>,
 }
 
+impl LaneNeed {
+    /// What to ask the route map for, the comfortable lane first. `long_m` is the
+    /// length of the robot with its load.
+    pub fn passages(&self, long_m: f64, avoid_wet: bool) -> Vec<Passage> {
+        let of = |width_m: f64| Passage {
+            avoid_wet,
+            ..Passage::new(width_m, self.body_m).with_length(long_m)
+        };
+        let mut widths = vec![self.open_m];
+        if let Some(slow) = self.slow_m {
+            // Room to turn on the spot is worth looking for before squeezing.
+            let narrower = [2.0 * of(slow).sweep_m() + 0.05, slow];
+            widths.extend(narrower.iter().filter(|w| **w >= slow && **w < self.open_m));
+        }
+        widths.into_iter().map(of).collect()
+    }
+}
+
+/// Length of a robot from the catalogue with a load on it, metres. 0 when the
+/// maker does not give it.
+pub fn loaded_length_m(robot: &RobotSpec, load: &Load) -> f64 {
+    let long = load.size_m[0].max(load.size_m[1]);
+    robot.footprint_l_mm.map_or(0.0, |l| long.max(l / 1000.0))
+}
+
 /// Widths for a robot from the catalogue. `None` when its own width is missing.
 pub fn lane_need(robot: &RobotSpec, load: &Load, people: bool) -> Option<LaneNeed> {
     let side = PERSON_CLEARANCE_M.value;
@@ -359,23 +385,11 @@ pub fn lane_need(robot: &RobotSpec, load: &Load, people: bool) -> Option<LaneNee
 /// Finds a route and says whether the aisles are wide enough for a robot.
 fn check_aisles(
     robot: &RobotSpec,
-    from: &str,
-    to: &str,
+    [from, to]: [&str; 2],
     w: &LaneNeed,
-    avoid_wet: bool,
+    passages: &[Passage],
     site: &Site,
 ) -> (Check, Option<Route>) {
-    let try_width = |width_m: f64| {
-        site.map.route(
-            from,
-            to,
-            &Passage {
-                width_m,
-                body_m: w.body_m,
-                avoid_wet,
-            },
-        )
-    };
     let people = if site.brief.people_share_aisles {
         format!(
             "People share the aisle, so there must be {} m free on each side.",
@@ -384,8 +398,17 @@ fn check_aisles(
     } else {
         "No people walk here.".to_string()
     };
-    let error = match try_width(w.open_m) {
-        Ok(route) => {
+    let mut failed = None;
+    for passage in passages {
+        let route = match site.map.route(from, to, passage) {
+            Ok(route) => route,
+            Err(e) => {
+                failed = Some((passage, e));
+                continue;
+            }
+        };
+        let have = Some(route.min_width_m);
+        let c = if passage.width_m >= w.open_m {
             let ok = robot.corridor_default_mm.map(|_| true);
             let mut why = format!("The way is wide enough. {people}");
             if ok.is_none() {
@@ -393,40 +416,31 @@ fn check_aisles(
                     " The maker gives no aisle width for normal driving. Ask before you buy.",
                 );
             }
-            let c = check(
-                "Aisle width",
-                ok,
-                w.open_m,
-                Some(route.min_width_m),
-                "m",
-                why,
+            check("Aisle width", ok, w.open_m, have, "m", why)
+        } else {
+            let why = format!(
+                "Only as a slow zone. The way is {:.2} m at its narrowest, less than the {:.2} m for normal driving. There the robot may do {} m/s at most, the floor must be marked, and nobody may stand in its way.",
+                route.min_width_m, w.open_m, SLOW_ZONE_M_S.value
             );
-            return (c, Some(route));
-        }
-        Err(e) => e,
-    };
-    let creep = w.slow_m.filter(|s| *s < w.open_m);
-    if let Some((slow, route)) = creep.and_then(|s| Some((s, try_width(s).ok()?))) {
-        let why = format!(
-            "Only as a slow zone. The way is {:.2} m at its narrowest, less than the {:.2} m for normal driving. There the robot may do {} m/s at most, the floor must be marked, and nobody may stand in its way.",
-            route.min_width_m, w.open_m, SLOW_ZONE_M_S.value
-        );
-        let have = Some(route.min_width_m);
-        let c = check("Aisle width", Some(true), slow, have, "m", why);
+            let slow = w.slow_m.unwrap_or(passage.width_m);
+            check("Aisle width", Some(true), slow, have, "m", why)
+        };
         return (c, Some(route));
     }
-    let need = w.slow_m.unwrap_or(w.open_m).min(w.open_m);
-    let have = match &error {
-        RouteError::TooNarrow { have_m, .. } => *have_m,
-        _ => 0.0,
-    };
+    let (mut need, mut have, mut turning) = (w.slow_m.unwrap_or(w.open_m), 0.0, false);
+    if let Some((passage, RouteError::TooNarrow { need_m, have_m, .. })) = &failed {
+        // Wide enough to drive through is not wide enough to turn.
+        turning = (need_m - passage.width_m).abs() > 1e-9;
+        (need, have) = (if turning { *need_m } else { need }, *have_m);
+    }
     // Without a maker's figure for narrow aisles we cannot say no for sure,
     // as long as the robot itself would fit through.
-    let ok = if w.slow_m.is_none() && have > w.body_m {
+    let ok = if w.slow_m.is_none() && have > w.body_m && !turning {
         None
     } else {
         Some(false)
     };
+    let error = failed.map_or(String::new(), |(_, e)| e.to_string());
     let mut why = format!("{error} {people}");
     if ok.is_none() {
         why.push_str(" The maker gives no figure for narrow aisles. Ask before you buy.");
@@ -478,17 +492,20 @@ fn check_mobile(job: &Job, robot: &RobotSpec, site: &Site) -> Checked {
             "The maker does not give the width of this robot. Ask before you buy.".to_string(),
         )),
         Some(w) => {
-            let (aisles, found) = check_aisles(robot, from, to, &w, dry_only, site);
+            let long = loaded_length_m(robot, load);
+            let aisles =
+                |avoid_wet| check_aisles(robot, [from, to], &w, &w.passages(long, avoid_wet), site);
+            let (aisle, found) = aisles(dry_only);
             if found.is_some() {
-                checks.push(aisles);
+                checks.push(aisle);
                 route = found;
             } else {
-                let (aisles, found) = check_aisles(robot, from, to, &w, false, site);
+                let (aisle, found) = aisles(false);
                 // It gets through, but only past a wet machine.
                 if dry_only && found.is_some() {
                     checks.push(splash_check(robot, "The only way"));
                 }
-                checks.push(aisles);
+                checks.push(aisle);
                 route = found;
             }
             if let Some(r) = &route {
@@ -641,7 +658,8 @@ fn turning_check(robot: &RobotSpec, load: &Load, route: &Route, map: &RouteMap) 
     )
 }
 
-/// Seconds for one delivery and the way back, creeping through narrow stretches.
+/// Seconds for one delivery and the way back: creeping through narrow stretches
+/// and up to the stations, and turning on the spot where the way bends.
 pub(crate) fn trip_s(
     route: &Route,
     top_speed_m_s: f64,
@@ -657,11 +675,34 @@ pub(crate) fn trip_s(
     let average = SPEED_SHARE.value * top;
     let slow_m = slow_length_m(route, open_width_m, map);
     delivery_cycle_s(route.length_m, average, LOAD_S.value, LOAD_S.value)
-        + 2.0 * slow_m * (1.0 / SLOW_ZONE_M_S.value - 1.0 / average).max(0.0)
+        + (2.0 * slow_m + 4.0 * dock_m(route))
+            * (1.0 / SLOW_ZONE_M_S.value - 1.0 / average).max(0.0)
+        + turning_rad(route) / TURN_RAD_S.value
+}
+
+/// Mean length of the last straight bit up to a station. It is driven four times
+/// in a round trip, in and out at both ends.
+fn dock_m(route: &Route) -> f64 {
+    match route.points.as_slice() {
+        [a, b, .., c, d] => (dist(*a, *b) + dist(*c, *d)) / 2.0,
+        _ => 0.0,
+    }
+}
+
+/// How far the robot turns on the spot in a round trip, radians. It comes to a
+/// station nose first and leaves it backwards, which makes half a turn at each.
+fn turning_rad(route: &Route) -> f64 {
+    let heading = |p: [f64; 2], q: [f64; 2]| (q[1] - p[1]).atan2(q[0] - p[0]);
+    let lane = &route.points[1..route.points.len().max(2) - 1];
+    let bends = lane
+        .windows(3)
+        .map(|w| wrap(heading(w[1], w[2]) - heading(w[0], w[1])).abs())
+        .filter(|turn| *turn > SHARP_RAD);
+    2.0 * std::f64::consts::PI + 2.0 * bends.sum::<f64>()
 }
 
 /// Length of the lane that is narrower than a robot needs for normal driving.
-/// The docking legs at both ends are short and are part of the loading time.
+/// The docking legs at both ends are counted by [`dock_m`].
 fn slow_length_m(route: &Route, open_width_m: f64, map: &RouteMap) -> f64 {
     let lane = route
         .points

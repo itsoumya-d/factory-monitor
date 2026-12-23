@@ -19,7 +19,13 @@ pub const STANDARD_NODES: &[&str] = &[
     "UndockRobot",
 ];
 /// Actions that Nav2 does not have. Whoever installs the robot has to write them.
-pub const CUSTOM_NODES: &[&str] = &["TakeLoad", "PutLoadDown", "WaitForSignal", "WaitForBattery"];
+pub const CUSTOM_NODES: &[&str] = &[
+    "LimitSpeed",
+    "TakeLoad",
+    "PutLoadDown",
+    "WaitForSignal",
+    "WaitForBattery",
+];
 
 /// One round of a program as a behaviour tree for Nav2.
 ///
@@ -65,8 +71,14 @@ pub fn nav2_tree(plan: &Plan, world: &World) -> Result<String, EmitError> {
     }
     for (i, step) in plan.steps.iter().enumerate() {
         let line = match step {
-            Step::GoTo { station, .. } => {
+            Step::GoTo {
+                station,
+                max_speed_m_s,
+            } => {
                 here = station;
+                let limit = max_speed_m_s
+                    .unwrap_or(f64::INFINITY)
+                    .min(unit.top_speed_m_s);
                 let key = format!("{}_lane", key(station));
                 if let Some((dock, _)) = &stops[i] {
                     let pose = format!(
@@ -78,7 +90,8 @@ pub fn nav2_tree(plan: &Plan, world: &World) -> Result<String, EmitError> {
                     }
                 }
                 format!(
-                    r#"      <RecoveryNode number_of_retries="2" name="go_to_{key}">
+                    r#"      <LimitSpeed max_speed_m_s="{limit:.2}"/>
+      <RecoveryNode number_of_retries="2" name="go_to_{key}">
         <NavigateToPose goal="{{{key}}}"/>
         <Wait wait_duration="5.0"/>
       </RecoveryNode>"#
@@ -103,6 +116,7 @@ pub fn nav2_tree(plan: &Plan, world: &World) -> Result<String, EmitError> {
         steps.push('\n');
     }
     let models: String = [
+        ("LimitSpeed", "max_speed_m_s"),
         ("TakeLoad", "station;seconds"),
         ("PutLoadDown", "station;seconds"),
         ("WaitForSignal", "signal;timeout_s"),
@@ -120,9 +134,12 @@ pub fn nav2_tree(plan: &Plan, world: &World) -> Result<String, EmitError> {
     Ok(format!(
         r#"<!-- {DRAFT}
      Job: {}. Robot: {}, {} on this job.
-     Speed limit: {:.2} m/s, and 0.3 m/s where the way is narrower than {:.2} m. Set both in Nav2: this tree does not.
-     TakeLoad, PutLoadDown, WaitForSignal and WaitForBattery are not Nav2 nodes. They have to be written for this robot.
+     This tree is one round. Whoever starts it has to start it again when it ends, whether it ends well or not.
+     LimitSpeed, TakeLoad, PutLoadDown, WaitForSignal and WaitForBattery are not Nav2 nodes. They have to be written for this robot.
+     LimitSpeed must hold until the next LimitSpeed. In Nav2 it can publish a SpeedLimit message for the controller server.
+     {:.2} m/s is the most this robot may drive here. Where the way is narrower than {:.2} m it is 0.3 m/s. Set that zone in Nav2 with a speed filter: this tree does not.
      TakeLoad and PutLoadDown also drive the last bit to the station and back out again.
+     WaitForSignal has to fail when timeout_s is over. Then the round ends and starts again from the top, as in the simulation.
      Goals in the frame of the hall map, in metres and radians:
        {}
 -->

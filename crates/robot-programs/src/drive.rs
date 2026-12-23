@@ -1,13 +1,13 @@
 //! How a mobile robot moves along a way: speed limits, braking and turning.
 
-use robot_planner::physics::{DRIVE_ACCEL, SLOW_ZONE_M_S};
+use robot_planner::physics::{DRIVE_ACCEL, SLOW_ZONE_M_S, TURN_RAD_S};
 use site_scan::types::Obb;
 
 use crate::context::{Mobile, P2, SHARP_RAD, World, bend, dist, lerp, samples, wrap};
 
-/// Turning speed on the spot, rad/s. An assumption.
-pub(crate) const SPIN_RAD_S: f64 = 0.6;
-/// Speed through a gentler bend, m/s.
+/// Speed through a gentler bend, m/s. At this speed the robot turns as fast as it
+/// does on the spot. When it goes slower it turns slower, so a robot that brakes in
+/// a bend does not swing its nose any further.
 const BEND_M_S: f64 = 0.5;
 /// Spacing of the speed limits along a way, metres.
 const STEP_M: f64 = 0.05;
@@ -46,12 +46,10 @@ pub(crate) enum Motion {
     Turn {
         to: f64,
     },
-    /// Speed it would like, the direction it moves in, and whether it turns on
-    /// the way.
+    /// Speed it would like, and the direction it moves in.
     Roll {
         speed: f64,
         heading: f64,
-        bends: bool,
     },
     Arrived,
 }
@@ -106,12 +104,7 @@ impl Drive {
                 self.along = 0.0;
                 continue;
             }
-            let heading = leg.heading(self.along);
-            let nose = if leg.backwards {
-                wrap(heading + std::f64::consts::PI)
-            } else {
-                heading
-            };
+            let (heading, nose) = (leg.heading(self.along), leg.nose(self.along));
             let off = wrap(nose - pose.yaw).abs();
             if off > 0.02 && pose.speed == 0.0 && self.along == 0.0 || off > SHARP_RAD {
                 return Motion::Turn { to: nose };
@@ -119,7 +112,6 @@ impl Drive {
             return Motion::Roll {
                 speed: leg.limit_at(self.along),
                 heading,
-                bends: off > 0.02,
             };
         }
         Motion::Arrived
@@ -137,12 +129,16 @@ impl Drive {
             pose.speed = 0.0;
         }
         pose.at = leg.point(self.along);
-        let turned = if leg.backwards {
-            std::f64::consts::PI
-        } else {
-            0.0
-        };
-        turn(pose, wrap(leg.heading(self.along) + turned), dt);
+        let share = (step / dt / BEND_M_S).min(1.0);
+        turn(pose, leg.nose(self.along), share * dt);
+    }
+
+    /// Where it will be after this many metres without a stop, and where its nose
+    /// points then. It never looks past the next bend that it takes standing still.
+    pub fn after(&self, metres: f64) -> Option<(P2, f64)> {
+        let leg = self.legs.get(self.leg)?;
+        let along = (self.along + metres).min(leg.length());
+        Some((leg.point(along), leg.nose(along)))
     }
 
     /// Whether it stands at the start of a stretch, where it may have to turn.
@@ -214,6 +210,16 @@ impl Leg {
         (b[1] - a[1]).atan2(b[0] - a[0])
     }
 
+    /// Where the nose points: backwards on the way out of a station.
+    fn nose(&self, along: f64) -> f64 {
+        let turned = if self.backwards {
+            std::f64::consts::PI
+        } else {
+            0.0
+        };
+        wrap(self.heading(along) + turned)
+    }
+
     /// Highest speed here that still lets the robot stop at the end of the leg.
     fn limit_at(&self, along: f64) -> f64 {
         let i = ((along / STEP_M) as usize).min(self.limit.len() - 1);
@@ -225,7 +231,7 @@ impl Leg {
 /// Turns towards a direction at the turning speed.
 pub(crate) fn turn(pose: &mut Pose, to: f64, dt: f64) {
     let off = wrap(to - pose.yaw);
-    let most = SPIN_RAD_S * dt;
+    let most = TURN_RAD_S.value * dt;
     pose.yaw = wrap(pose.yaw + off.clamp(-most, most));
 }
 

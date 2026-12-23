@@ -23,38 +23,62 @@ pub(crate) fn find_way(
     window: Window,
     open: &impl Fn(P2) -> bool,
 ) -> Option<Vec<P2>> {
-    let Window { step_m, half } = window;
-    let (nx, ny) = (2 * half[0] + 1, 2 * half[1] + 1);
-    let cell = |k: usize| ((goal[k] - at[k]) / step_m).round() as i32;
-    let (gx, gy) = (cell(0) + half[0], cell(1) + half[1]);
-    if gx < 0 || gy < 0 || gx >= nx || gy >= ny {
+    let cell = |k: usize| ((goal[k] - at[k]) / window.step_m).round() as i32;
+    let (gx, gy) = (cell(0), cell(1));
+    if gx.abs() > window.half[0] || gy.abs() > window.half[1] {
         return None;
     }
-    let index = |x: i32, y: i32| (y * nx + x) as usize;
-    let place = |i: usize| {
-        let (x, y) = (i as i32 % nx - half[0], i as i32 / nx - half[1]);
-        [at[0] + step_m * f64::from(x), at[1] + step_m * f64::from(y)]
-    };
     // Tenths of a step still to go, at the least.
     let guess = |x: i32, y: i32| {
         let (dx, dy) = ((x - gx).unsigned_abs(), (y - gy).unsigned_abs());
         10 * dx.max(dy) + 4 * dx.min(dy)
     };
-    let (start, end) = (index(half[0], half[1]), index(gx, gy));
-    let mut cost = vec![u32::MAX; (nx * ny) as usize];
+    let mut way = search(at, window, &guess, &|x, y, _| (x, y) == (gx, gy), open)?;
+    if let Some(last) = way.last_mut().filter(|_| (gx, gy) != (0, 0)) {
+        *last = goal;
+    } else {
+        way.push(goal);
+    }
+    Some(way)
+}
+
+/// Shortest way in steps to the nearest point for which `wanted` holds.
+pub(crate) fn find_nearest(
+    at: P2,
+    window: Window,
+    wanted: &impl Fn(P2) -> bool,
+    open: &impl Fn(P2) -> bool,
+) -> Option<Vec<P2>> {
+    search(at, window, &|_, _| 0, &|_, _, p| wanted(p), open)
+}
+
+/// The search behind both. Steps are counted from the start.
+fn search(
+    at: P2,
+    window: Window,
+    guess: &impl Fn(i32, i32) -> u32,
+    is_end: &impl Fn(i32, i32, P2) -> bool,
+    open: &impl Fn(P2) -> bool,
+) -> Option<Vec<P2>> {
+    let Window { step_m, half } = window;
+    let nx = 2 * half[0] + 1;
+    let index = |x: i32, y: i32| ((y + half[1]) * nx + x + half[0]) as usize;
+    let steps = |i: usize| (i as i32 % nx - half[0], i as i32 / nx - half[1]);
+    let place = |(x, y): (i32, i32)| [at[0] + step_m * f64::from(x), at[1] + step_m * f64::from(y)];
+    let start = index(0, 0);
+    let mut cost = vec![u32::MAX; (nx * (2 * half[1] + 1)) as usize];
     let mut from = vec![u32::MAX; cost.len()];
-    let mut queue = BinaryHeap::from([Reverse((guess(half[0], half[1]), start))]);
+    let mut queue = BinaryHeap::from([Reverse((guess(0, 0), start))]);
     cost[start] = 0;
     while let Some(Reverse((sum, i))) = queue.pop() {
-        let (x, y) = (i as i32 % nx, i as i32 / nx);
-        if i == end {
-            let mut way = vec![goal];
-            let mut k = from[end];
-            while k != u32::MAX && k as usize != start {
-                way.push(place(k as usize));
+        let (x, y) = steps(i);
+        if is_end(x, y, place((x, y))) {
+            let mut way = vec![place((x, y))];
+            let mut k = from[i];
+            while k != u32::MAX {
+                way.push(place(steps(k as usize)));
                 k = from[k as usize];
             }
-            way.push(at);
             way.reverse();
             return Some(way);
         }
@@ -72,12 +96,13 @@ pub(crate) fn find_way(
             (-1, -1),
         ] {
             let (px, py) = (x + dx, y + dy);
-            if px < 0 || py < 0 || px >= nx || py >= ny {
+            if px.abs() > half[0] || py.abs() > half[1] {
                 continue;
             }
             let j = index(px, py);
             let next = cost[i] + if dx * dy == 0 { 10 } else { 14 };
-            if next < cost[j] && (j == end || open(place(j))) {
+            let p = place((px, py));
+            if next < cost[j] && (is_end(px, py, p) || open(p)) {
                 (cost[j], from[j]) = (next, i as u32);
                 queue.push(Reverse((next + guess(px, py), j)));
             }
@@ -125,6 +150,16 @@ mod tests {
         // A corner may be cut a little, because lines are checked every 0.1 m.
         assert!(length > least - 0.1 && length < least * 1.08, "{length}");
         assert!(straight.len() < 8, "{straight:?}");
+    }
+
+    #[test]
+    fn the_nearest_wanted_point_is_found_round_the_corner() {
+        // Everything beyond the wall is wanted. The door is the only way there.
+        let way = find_nearest([0.0, 0.0], HALL, &|p| p[0] >= 1.1, &wall).unwrap_or_default();
+        let end = way[way.len() - 1];
+        assert!((end[0] - 1.1).abs() < 0.11 && end[1] > 1.95, "{end:?}");
+        assert!(way.iter().all(|p| wall(*p)));
+        assert_eq!(find_nearest([0.0, 0.0], HALL, &|p| p[0] > 9.0, &wall), None);
     }
 
     #[test]

@@ -37,6 +37,21 @@ pub fn units_needed(rate_per_h: f64, cycle_s: f64, availability: f64) -> u32 {
     ))
 }
 
+/// Whole robots needed when they share the floor with robots on other jobs and
+/// charge from a modest charger. Both take time off the work.
+pub fn units_among_others(
+    rate_per_h: f64,
+    cycle_s: f64,
+    availability: f64,
+    average_w: f64,
+    charger_w: f64,
+) -> u32 {
+    let work = fleet_load(rate_per_h, cycle_s, 1.0, TRAFFIC_FACTOR.value);
+    // What a robot draws all the time has to go back in while it stands there.
+    let free = availability - average_w / charger_w;
+    ceil_u32(work / free.max(0.1)).max(1)
+}
+
 /// Chargers for a fleet at an average draw, allowing for queues. At least one.
 pub fn chargers_needed(robots: u32, average_w: f64, charger_w: f64) -> u32 {
     ceil_u32(f64::from(robots) * average_w / (charger_w * CHARGER_USE.value)).max(1)
@@ -88,6 +103,16 @@ mod tests {
         assert!((fleet_load(20.0, cycle, 0.9, 0.85) - 1.307).abs() < 0.001);
         assert_eq!(units_needed(20.0, cycle, 0.9), 2);
         assert_eq!(units_needed(18.0, cycle, 0.9), 1);
+    }
+
+    #[test]
+    fn traffic_and_charging_cost_a_busy_cart_its_spare_time() {
+        // 15 trips of 170 s an hour are 0.708 robots, and 0.833 with traffic. 165 W
+        // from a 1500 W charger leave 0.9 - 0.11 = 0.79 of its time.
+        assert_eq!(units_needed(15.0, 170.0, 0.9), 1);
+        assert_eq!(units_among_others(15.0, 170.0, 0.9, 165.0, 1500.0), 2);
+        // 15 trips of 120 s: 0.588 against the same 0.79.
+        assert_eq!(units_among_others(15.0, 120.0, 0.9, 165.0, 1500.0), 1);
     }
 
     #[test]

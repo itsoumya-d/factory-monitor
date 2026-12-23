@@ -26,6 +26,9 @@ struct Node {
 /// Charging is left to the fleet manager.
 ///
 /// The parameter names of `waitForTrigger` are not checked against the standard.
+/// The standard has no time limit for that action. The first node says that the
+/// fleet manager has to cancel the order when the time is over and send it again,
+/// which is what the simulation does.
 ///
 /// # Errors
 /// When the checks find a mistake, the robot is a fixed arm, or a step has no
@@ -62,7 +65,8 @@ pub fn vda5050_order(plan: &Plan, world: &World) -> Result<String, EmitError> {
             .theta
             .map_or(String::new(), |t| format!("\"theta\": {t:.5}, "));
         let note = if i == 0 {
-            format!("\"nodeDescriptor\": {}, ", json_text(DRAFT))
+            let note = format!("{DRAFT}{}", time_limits(plan));
+            format!("\"nodeDescriptor\": {}, ", json_text(&note))
         } else {
             String::new()
         };
@@ -90,6 +94,18 @@ pub fn vda5050_order(plan: &Plan, world: &World) -> Result<String, EmitError> {
     }
     out.push_str("\n ]\n}\n");
     Ok(out)
+}
+
+/// What the order itself cannot say about waits that take too long.
+fn time_limits(plan: &Plan) -> String {
+    let steps = plan.steps.iter().enumerate();
+    let limits = steps.filter_map(|(i, s)| match s {
+        Step::WaitFor { timeout_s, .. } => Some(format!(
+            " The action step-{i} may wait {timeout_s:.0} s. After that the fleet manager has to cancel this order and send it again, so that the round starts again from step 0."
+        )),
+        _ => None,
+    });
+    limits.collect()
 }
 
 fn nodes(

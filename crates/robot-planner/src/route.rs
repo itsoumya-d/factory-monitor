@@ -11,6 +11,7 @@ use std::fmt;
 use site_scan::session::ConfirmedLayout;
 use site_scan::types::{Cell, Obb, StationKind};
 
+use crate::chargers::between;
 use crate::types::{Proposal, Route};
 
 type P2 = [f64; 2];
@@ -21,8 +22,25 @@ pub const WET_ZONE_M: f64 = 2.0;
 /// How far a robot may leave the lane for the last straight bit to a station,
 /// beyond half the lane width.
 const REACH_IN_M: f64 = 0.5;
-/// Space left between a docked robot and the station.
-const DOCK_GAP_M: f64 = 0.05;
+/// Space left between the nose of a docked robot and the first thing in front of
+/// it, metres. That is the station, or whatever the scan saw sticking out of it.
+pub const DOCK_GAP_M: f64 = 0.05;
+/// Free floor on each side of a robot that pulls in, metres.
+const DOCK_SIDE_M: f64 = 0.05;
+/// A robot whose nose stays further off than this is not at the station, metres.
+/// A scan shows edges up to a hand wide, so it may not be much less.
+const AT_STATION_M: f64 = 0.25;
+/// Bends sharper than this are turned standing still, radians.
+pub const SHARP_RAD: f64 = 0.35;
+/// Room between two robots that turn at different stops, metres.
+const BETWEEN_STOPS_M: f64 = 0.3;
+/// Floor in front of a door that robots with another errand keep clear, metres.
+pub const DOOR_FREE_M: f64 = 1.5;
+/// What a place to stop should offer for the sake of others: room beside the stops
+/// of other jobs, off their lanes, and away from doors.
+const WISHES: usize = 3;
+/// How far the bend of a lane may be moved to where a robot can turn, metres.
+const MOVE_BEND_M: f64 = 1.5;
 /// Aisles narrower than this on each side cost extra, so wide ones win.
 const ROOMY_M: f64 = 1.5;
 
@@ -35,6 +53,11 @@ pub struct Passage {
     /// Width of the robot or its load, whichever is wider. The last straight
     /// bit up to a station only needs this much.
     pub body_m: f64,
+    /// Length of the robot or its load, whichever is longer. It decides where the
+    /// robot stops at a station and where it has room to turn. 0 when nobody
+    /// knows it: then the room to turn is not checked.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub long_m: f64,
     /// Stay [`WET_ZONE_M`] away from wet machines.
     pub avoid_wet: bool,
 }
@@ -44,7 +67,33 @@ impl Passage {
         Self {
             width_m,
             body_m,
+            long_m: 0.0,
             avoid_wet: false,
+        }
+    }
+
+    /// The same for a robot of this length.
+    #[must_use]
+    pub fn with_length(self, long_m: f64) -> Self {
+        Self { long_m, ..self }
+    }
+
+    /// Radius of the circle the robot sweeps when it turns on the spot. 0 when
+    /// its length is not known.
+    pub fn sweep_m(&self) -> f64 {
+        if self.long_m > 0.0 {
+            self.long_m.hypot(self.body_m) / 2.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Length from nose to tail. A robot of unknown length counts as square.
+    fn nose_to_tail_m(&self) -> f64 {
+        if self.long_m > 0.0 {
+            self.long_m
+        } else {
+            self.body_m
         }
     }
 }
@@ -111,6 +160,44 @@ struct Place {
     area: Obb,
 }
 
+/// Floor a robot needs at one end of its job.
+#[derive(Debug, Clone, Copy)]
+struct Stand {
+    /// It turns here, in a circle of this radius.
+    lane: P2,
+    sweep_m: f64,
+    /// It pulls in over this floor.
+    strip: Obb,
+}
+
+impl Stand {
+    fn new(lane: P2, stop: P2, passage: &Passage) -> Self {
+        let yaw = (stop[1] - lane[1]).atan2(stop[0] - lane[0]);
+        Self {
+            lane,
+            sweep_m: passage.sweep_m(),
+            strip: Obb {
+                center: lerp(lane, stop, 0.5),
+                half: [
+                    (dist(lane, stop) + passage.nose_to_tail_m()) / 2.0,
+                    passage.body_m / 2.0,
+                ],
+                yaw,
+            },
+        }
+    }
+
+    /// Whether two robots can come, load and go here without waiting for each other.
+    fn is_apart(&self, other: &Self) -> bool {
+        let clear =
+            |a: &Self, b: &Self| distance_to(&a.strip, b.lane) >= b.sweep_m + BETWEEN_STOPS_M;
+        dist(self.lane, other.lane) >= self.sweep_m + other.sweep_m + BETWEEN_STOPS_M
+            && clear(self, other)
+            && clear(other, self)
+            && between(&self.strip, &other.strip) >= BETWEEN_STOPS_M
+    }
+}
+
 /// The floor as a robot sees it: how far away the nearest obstacle is.
 #[derive(Debug, Clone)]
 pub struct RouteMap {
@@ -123,6 +210,10 @@ pub struct RouteMap {
     wet: Vec<bool>,
     gaps: Vec<NamedGap>,
     places: Vec<Place>,
+    /// Where robots on each of the other jobs load and unload.
+    stops: Vec<[Stand; 2]>,
+    /// Lanes that robots drive with nothing on board, and half of their width.
+    traffic: Vec<(Vec<P2>, f64)>,
 }
 
 impl RouteMap {
@@ -218,7 +309,41 @@ impl RouteMap {
             wet,
             gaps,
             places: stations.chain(doors).collect(),
+            stops: Vec::new(),
+            traffic: Vec::new(),
         }
+    }
+
+    /// The same floor, with robots on another job loading at both ends of `route`.
+    /// Routes worked out after that pull in somewhere else along a station, as far
+    /// as it is long enough. Two jobs at one spot make robots queue.
+    #[must_use]
+    pub fn with_stops_of(mut self, route: &Route, passage: &Passage) -> Self {
+        let p = &route.points;
+        if let (Some([a, b]), [first, .., last]) = (ends_of_lane(p), p.as_slice()) {
+            let stand = |lane, stop| Stand::new(lane, stop, passage);
+            self.stops.push([stand(a, *first), stand(b, *last)]);
+        }
+        self
+    }
+
+    /// The same floor, with the way back of the robots on `route` as well, and the
+    /// ways between it and the jobs before it. A robot that loads on such a lane
+    /// keeps all others waiting, so later routes stop beside it if they can.
+    #[must_use]
+    pub(crate) fn with_traffic_of(mut self, route: &Route, passages: &[Passage]) -> Self {
+        let (Some([first, last]), Some(widest)) = (ends_of_lane(&route.points), passages.first())
+        else {
+            return self;
+        };
+        let others = self.stops.iter().map(|ends| ends.map(|s| s.lane));
+        let runs = others.flat_map(|[start, end]| [[last, start], [end, first]]);
+        let runs = runs.chain([[last, first]]);
+        let way = |[from, to]: [P2; 2]| passages.iter().find_map(|p| self.path(from, to, p));
+        let lanes: Vec<Vec<P2>> = runs.filter_map(way).collect();
+        let half = widest.body_m / 2.0;
+        self.traffic.extend(lanes.into_iter().map(|l| (l, half)));
+        self.with_stops_of(route, widest)
     }
 
     /// The map for a proposal: the feet of its fixed robots block the floor, both
@@ -266,32 +391,78 @@ impl RouteMap {
 
     /// Best route between two stations or doors that offers what is asked.
     /// It starts and ends right beside each of them. The first and last leg are
-    /// the straight docking moves; all the rest offers the full width.
+    /// the straight docking moves, checked against the floor the scan saw; all the
+    /// rest offers the full width, and room to turn wherever the robot has to.
     ///
     /// # Errors
     /// When an id is unknown, or the widest way is too narrow.
     pub fn route(&self, from: &str, to: &str, passage: &Passage) -> Result<Route, RouteError> {
         let (a, b) = (self.place(from)?, self.place(to)?);
-        if let Some(points) = self.between(a, b, passage) {
-            return Ok(self.describe(a, b, points, passage.body_m));
+        let docks = [self.docks(a, passage), self.docks(b, passage)];
+        if let Some(points) = self.between(&docks, passage) {
+            return Ok(self.describe(a, b, points));
         }
         let widest = self.widest(from, to, passage.body_m, passage.avoid_wet)?;
+        if widest.min_width_m < passage.width_m {
+            return Err(RouteError::TooNarrow {
+                need_m: passage.width_m,
+                have_m: widest.min_width_m,
+                place: widest.narrowest_gap.and_then(|id| self.gap_label(&id)),
+            });
+        }
+        // The lanes are wide enough. It is the turning that fails.
+        let cramped = [a, b]
+            .into_iter()
+            .zip(&docks)
+            .find(|(_, d)| self.lane_ends(d, passage, 0).is_empty())
+            .map(|(place, _)| place);
+        let need_m = 2.0 * passage.sweep_m();
+        let have_m = cramped.map_or(widest.min_width_m, |p| self.widest_beside(p, passage));
         Err(RouteError::TooNarrow {
-            need_m: passage.width_m,
-            have_m: widest.min_width_m.min(passage.width_m),
-            place: widest.narrowest_gap.and_then(|id| self.gap_label(&id)),
+            need_m,
+            have_m: have_m.min(need_m - 0.01),
+            place: Some(match cramped {
+                Some(p) => format!("the place to turn in front of {}", p.label),
+                None => "a bend on the way, where it has to turn".to_string(),
+            }),
         })
+    }
+
+    /// The route for the first of these passages that there is one for.
+    ///
+    /// # Errors
+    /// What is wrong with the last of them.
+    pub fn first_route(
+        &self,
+        from: &str,
+        to: &str,
+        passages: &[Passage],
+    ) -> Result<Route, RouteError> {
+        let mut found = Err(RouteError::NoWay {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
+        for passage in passages {
+            found = self.route(from, to, passage);
+            if found.is_ok() {
+                break;
+            }
+        }
+        found
     }
 
     pub(crate) fn has_way(&self, from: &str, to: &str, passage: &Passage) -> bool {
         match (self.place(from), self.place(to)) {
-            (Ok(a), Ok(b)) => self.between(a, b, passage).is_some(),
+            (Ok(a), Ok(b)) => {
+                let docks = [self.docks(a, passage), self.docks(b, passage)];
+                self.between(&docks, passage).is_some()
+            }
             _ => false,
         }
     }
 
     /// The route with the most room at its narrowest place, for a robot body of
-    /// `body_m`.
+    /// `body_m`. Room to turn is not looked at.
     ///
     /// # Errors
     /// When an id is unknown or nothing can get through at all.
@@ -303,16 +474,18 @@ impl RouteMap {
         avoid_wet: bool,
     ) -> Result<Route, RouteError> {
         let (a, b) = (self.place(from)?, self.place(to)?);
-        let try_width = |width_m: f64| {
-            let passage = Passage {
-                width_m,
-                body_m,
-                avoid_wet,
-            };
-            self.between(a, b, &passage)
-        };
         let (mut low, mut high) = (2.0 * self.cell_m, 12.0);
-        let Some(mut best) = try_width(low) else {
+        let passage = |width_m: f64| Passage {
+            avoid_wet,
+            ..Passage::new(width_m, body_m)
+        };
+        let docks = [self.docks(a, &passage(high)), self.docks(b, &passage(high))];
+        let between = |width_m: f64| {
+            let passage = passage(width_m);
+            let ends = docks.each_ref().map(|d| self.lane_ends(d, &passage, 0));
+            self.join(&docks, &ends, &passage)
+        };
+        let Some(mut best) = between(low) else {
             return Err(RouteError::NoWay {
                 from: a.label.clone(),
                 to: b.label.clone(),
@@ -320,12 +493,12 @@ impl RouteMap {
         };
         while high - low > 0.01 {
             let mid = (low + high) / 2.0;
-            match try_width(mid) {
+            match between(mid) {
                 Some(points) => (low, best) = (mid, points),
                 None => high = mid,
             }
         }
-        Ok(self.describe(a, b, best, body_m))
+        Ok(self.describe(a, b, best))
     }
 
     /// Way from one point to another, for example to a charger. The ends are
@@ -346,6 +519,28 @@ impl RouteMap {
         points.insert(0, from);
         points.push(to);
         Some(points)
+    }
+
+    /// Way a robot can really drive from one point to another: its body fits all
+    /// along, and it has room to turn where the way bends.
+    pub fn way(&self, from: P2, to: P2, passage: &Passage) -> Option<Vec<P2>> {
+        self.way_ahead(from, to, passage).or_else(|| {
+            // Bends are given room one after the other, so the search can fail in one
+            // direction only. A robot that turns on the spot can drive any way back.
+            let mut back = self.way_ahead(to, from, passage)?;
+            back.reverse();
+            Some(back)
+        })
+    }
+
+    fn way_ahead(&self, from: P2, to: P2, passage: &Passage) -> Option<Vec<P2>> {
+        let points = self.roomy_bends(self.path(from, to, passage)?, passage)?;
+        let half = passage.body_m / 2.0 + 0.02;
+        let fits = |w: &[P2]| {
+            let mut line = self.samples(w[0], w[1]).into_iter();
+            line.all(|p| self.clearance_at(p) >= half)
+        };
+        points.windows(2).all(fits).then_some(points)
     }
 
     /// Driving distance from the nearest of `starts` to every cell, metres.
@@ -431,7 +626,10 @@ impl RouteMap {
 
     /// Lane cells from which a robot can turn in to a place.
     fn near(&self, place: &Place, passage: &Passage) -> Vec<usize> {
-        let limit = passage.width_m / 2.0 + REACH_IN_M;
+        self.near_within(place, lane_end_limit_m(passage), passage)
+    }
+
+    fn near_within(&self, place: &Place, limit: f64, passage: &Passage) -> Vec<usize> {
         let r = place.area.bounding_rect();
         let cells = |axis: usize, n: usize| {
             let low = (r.min[axis] - limit - self.origin[axis]) / self.cell_m;
@@ -450,29 +648,222 @@ impl RouteMap {
         near
     }
 
-    fn between(&self, from: &Place, to: &Place, passage: &Passage) -> Option<Vec<P2>> {
-        // A robot turns in square to a side, never to a corner. That is only
-        // safe where the station itself is the nearest thing: then the whole
-        // straight bit has as much room as the lane had.
-        let beside = |place: &Place| {
-            let [long, wide] = place.area.half;
-            let faces = |along: f64, half: f64| along.abs() <= half - (0.4 * half).min(0.3);
-            let mut cells = self.near(place, passage);
-            cells.retain(|i| {
-                let p = self.center(*i);
-                let q = place.area.local(p);
-                (faces(q[0], long) || faces(q[1], wide) && wide > 0.0)
-                    && distance_to(&place.area, p) <= f64::from(self.free_m[*i]) + 3.0 * self.cell_m
-            });
-            cells
+    /// Cells where the lane may end: the robot has room to turn there, and from
+    /// there it can pull in straight, square to a side and never to a corner.
+    /// Of all the [`WISHES`], the first so many count where some cell grants them.
+    fn lane_ends(&self, docks: &Docks, passage: &Passage, wishes: usize) -> Vec<usize> {
+        let area = &docks.place.area;
+        let [long, wide] = area.half;
+        let faces = |along: f64, half: f64| along.abs() <= half - (0.4 * half).min(0.3);
+        let mut cells = self.near(&docks.place, passage);
+        cells.retain(|i| {
+            let p = self.center(*i);
+            let q = area.local(p);
+            let free = f64::from(self.free_m[*i]);
+            free >= passage.sweep_m()
+                && (faces(q[0], long) || faces(q[1], wide) && wide > 0.0)
+                // Where the station is the nearest thing, the straight bit has as
+                // much room as the lane had.
+                && distance_to(area, p) <= free + 3.0 * self.cell_m
+                && docks.stop(p).is_some()
+        });
+        let own = passage.sweep_m() + BETWEEN_STOPS_M;
+        let apart = |i: &usize| {
+            let p = self.center(*i);
+            docks.stop(p).is_some_and(|stop| {
+                let here = Stand::new(p, stop, passage);
+                self.stops.iter().flatten().all(|s| here.is_apart(s))
+            })
         };
-        self.chain(&beside(from), &beside(to), passage)
+        let off_lanes = |i: &usize| {
+            let p = self.center(*i);
+            self.traffic.iter().all(|(lane, half)| {
+                let mut legs = lane.windows(2);
+                legs.all(|w| dist_to_line(p, w[0], w[1]) >= half + own)
+            })
+        };
+        // A robot often waits here for the next load. A door has no depth.
+        let doors = || self.places.iter().filter(|p| p.area.half[1] == 0.0);
+        let off_doors = |i: &usize| {
+            let p = self.center(*i);
+            let mut others = doors().filter(|d| d.id != docks.place.id);
+            others.all(|d| distance_to(&d.area, p) >= passage.sweep_m() + DOOR_FREE_M)
+        };
+        // The more of these a cell offers the better, in this order.
+        let all: [&dyn Fn(&usize) -> bool; WISHES] = [&apart, &off_lanes, &off_doors];
+        for wish in &all[..wishes.min(WISHES)] {
+            let better: Vec<usize> = cells.iter().copied().filter(wish).collect();
+            if !better.is_empty() {
+                cells = better;
+            }
+        }
+        cells
+    }
+
+    /// Widest circle on the floor in front of a place, metres across.
+    fn widest_beside(&self, place: &Place, passage: &Passage) -> f64 {
+        let any = Passage::new(2.0 * self.cell_m, passage.body_m);
+        let near = self.near_within(place, lane_end_limit_m(passage), &any);
+        near.into_iter()
+            .map(|i| 2.0 * f64::from(self.free_m[i]))
+            .fold(0.0, f64::max)
+    }
+
+    /// The way with the best places to stop that has room all along. A place that
+    /// is better for the others is of no use when this robot cannot get there.
+    fn between(&self, docks: &[Docks; 2], passage: &Passage) -> Option<Vec<P2>> {
+        let mut tried: Option<[Vec<usize>; 2]> = None;
+        (0..=WISHES).rev().find_map(|wishes| {
+            let ends = docks.each_ref().map(|d| self.lane_ends(d, passage, wishes));
+            if tried.as_ref() == Some(&ends) {
+                return None;
+            }
+            let way = self.join(docks, &ends, passage);
+            tried = Some(ends);
+            way
+        })
+    }
+
+    fn join(
+        &self,
+        docks: &[Docks; 2],
+        ends: &[Vec<usize>; 2],
+        passage: &Passage,
+    ) -> Option<Vec<P2>> {
+        let [from, to] = ends;
+        let lane = self.roomy_bends(self.chain(from, to, passage)?, passage)?;
+        let first = docks[0].stop(*lane.first()?)?;
+        let last = docks[1].stop(*lane.last()?)?;
+        Some([first].into_iter().chain(lane).chain([last]).collect())
     }
 
     fn chain(&self, starts: &[usize], goals: &[usize], passage: &Passage) -> Option<Vec<P2>> {
         let cells = self.search(starts, goals, passage)?;
         let points: Vec<P2> = cells.into_iter().map(|i| self.center(i)).collect();
         Some(self.straighten(&points, passage))
+    }
+
+    /// Moves every bend that is too tight for the robot to a place nearby where it
+    /// can turn. `None` when there is none: a way that is wide enough for driving
+    /// straight on may still have a corner that a long robot does not get round.
+    fn roomy_bends(&self, mut points: Vec<P2>, passage: &Passage) -> Option<Vec<P2>> {
+        let sweep = passage.sweep_m();
+        if sweep <= 0.0 {
+            return Some(points);
+        }
+        for _ in 0..4 {
+            let tight = |w: &[P2]| !self.turns_free(w[0], w[1], w[2], passage);
+            let Some(i) = points.windows(3).position(tight) else {
+                return Some(points);
+            };
+            for i in i + 1..points.len() - 1 {
+                let [a, v, b] = [points[i - 1], points[i], points[i + 1]];
+                if self.turns_free(a, v, b, passage) {
+                    continue;
+                }
+                let r = (MOVE_BEND_M / self.cell_m) as i32;
+                let mut spots: Vec<P2> = (-r..=r)
+                    .flat_map(|x| (-r..=r).map(move |y| (x, y)))
+                    .map(|(x, y)| [f64::from(x) * self.cell_m, f64::from(y) * self.cell_m])
+                    .map(|d| [v[0] + d[0], v[1] + d[1]])
+                    .filter(|p| self.clearance_at(*p) >= sweep.max(passage.width_m / 2.0))
+                    .collect();
+                let way = |p: &P2| dist(a, *p) + dist(*p, b);
+                spots.sort_by(|p, q| way(p).total_cmp(&way(q)));
+                let half = passage.body_m / 2.0;
+                let open = |p: &P2| {
+                    self.line_is_clear(a, *p, half, passage)
+                        && self.line_is_clear(*p, b, half, passage)
+                };
+                points[i] = spots.into_iter().find(open)?;
+            }
+        }
+        None
+    }
+
+    /// Whether a robot gets round the bend at `v` without its corners touching
+    /// anything. It turns on the spot in a sharp bend, and on the move in others.
+    fn turns_free(&self, a: P2, v: P2, b: P2, passage: &Passage) -> bool {
+        if self.clearance_at(v) >= passage.sweep_m() || dist(a, v) < 1e-6 || dist(v, b) < 1e-6 {
+            return true;
+        }
+        let heading = |p: P2, q: P2| (q[1] - p[1]).atan2(q[0] - p[0]);
+        let (before, after) = (heading(a, v), heading(v, b));
+        let turn = crate::kinematics::wrap(after - before);
+        if turn.abs() > SHARP_RAD {
+            return false;
+        }
+        // It has turned within the next 0.3 m. Nobody knows how far along that is
+        // done, so all headings have to fit at all of these points.
+        [0.0, 0.15, 0.3_f64].into_iter().all(|on| {
+            let on = on.min(dist(v, b));
+            let p = [v[0] + on * after.cos(), v[1] + on * after.sin()];
+            [0.0, 0.5, 1.0].into_iter().all(|t| {
+                self.is_free(&Obb {
+                    center: p,
+                    half: [passage.nose_to_tail_m() / 2.0, passage.body_m / 2.0],
+                    yaw: before + t * turn,
+                })
+            })
+        })
+    }
+
+    /// Whether the edge of a rectangle lies on free floor all the way round.
+    pub fn is_free(&self, o: &Obb) -> bool {
+        if self.clearance_at(o.center) >= o.half[0].hypot(o.half[1]) {
+            return true;
+        }
+        let c = o.corners();
+        (0..4).all(|i| {
+            let mut edge = self.samples(c[i], c[(i + 1) % 4]).into_iter();
+            edge.all(|p| self.clearance_at(p) > 0.0)
+        })
+    }
+
+    /// Works out how far in a robot can pull at every point along a place.
+    fn docks(&self, place: &Place, passage: &Passage) -> Docks {
+        let step = self.cell_m / 2.0;
+        let rows = (lane_end_limit_m(passage) / step).ceil() as usize + 1;
+        let beside = ((passage.body_m / 2.0 + DOCK_SIDE_M) / step).ceil() as usize;
+        let area = place.area;
+        let sides = [(1, 1.0), (1, -1.0), (0, 1.0), (0, -1.0)].map(|(out, sign)| {
+            let along = area.half[1 - out];
+            let columns = (2.0 * along / step).ceil() as usize + 1;
+            let mut blocked = vec![0u16; rows * columns];
+            let mut so_far = vec![0u16; columns];
+            for row in 0..rows {
+                let off = sign * (area.half[out] + (row as f64 + 0.5) * step);
+                // How many blocked points there are up to each one of this row.
+                let mut sum = 0u32;
+                let sums: Vec<u32> = (0..columns + 2 * beside)
+                    .map(|i| {
+                        let t = (i as f64 - beside as f64) * step - along;
+                        let p = if out == 1 {
+                            area.at(t, off)
+                        } else {
+                            area.at(off, t)
+                        };
+                        sum += u32::from(self.clearance_at(p) <= 0.0);
+                        sum
+                    })
+                    .collect();
+                for (c, last) in so_far.iter_mut().enumerate() {
+                    let before = c.checked_sub(1).map_or(0, |i| sums[i]);
+                    if sums[c + 2 * beside] > before {
+                        *last = row as u16 + 1;
+                    }
+                    blocked[row * columns + c] = *last;
+                }
+            }
+            DockSide { columns, blocked }
+        });
+        Docks {
+            place: place.clone(),
+            half_m: passage.nose_to_tail_m() / 2.0,
+            any_length: passage.long_m <= 0.0,
+            step_m: step,
+            sides,
+        }
     }
 
     /// Cheapest chain of cells from any start to any goal. Narrow floor costs
@@ -567,16 +958,9 @@ impl RouteMap {
         (0..=n).map(|i| lerp(a, b, i as f64 / n as f64)).collect()
     }
 
-    fn describe(&self, from: &Place, to: &Place, lane: Vec<P2>, body_m: f64) -> Route {
-        let dock = |place: &Place, lane_end: Option<&P2>| {
-            lane_end.map(|e| {
-                let wall = nearest_point(&place.area, *e);
-                let d = dist(wall, *e);
-                let stop = (body_m / 2.0 + DOCK_GAP_M).min(d);
-                lerp(wall, *e, stop / d.max(1e-9))
-            })
-        };
-        let (first, last) = (dock(from, lane.first()), dock(to, lane.last()));
+    /// `points` begin and end with the stop at a place.
+    fn describe(&self, from: &Place, to: &Place, points: Vec<P2>) -> Route {
+        let lane = &points[1..points.len() - 1];
         let legs = || lane.windows(2).map(|w| (w[0], w[1]));
         let min_width_m = legs()
             .flat_map(|(a, b)| self.samples(a, b))
@@ -590,7 +974,6 @@ impl RouteMap {
             .filter(|g| legs().any(|(a, b)| crosses(a, b, g.a, g.b)))
             .min_by(|x, y| x.lower_m.total_cmp(&y.lower_m))
             .map(|g| g.id.clone());
-        let points: Vec<P2> = first.into_iter().chain(lane).chain(last).collect();
         Route {
             from: from.id.clone(),
             to: to.id.clone(),
@@ -603,6 +986,73 @@ impl RouteMap {
     }
 }
 
+/// Where the lane between two stops begins and ends. The points of a route begin
+/// and end with the stops themselves.
+pub(crate) fn ends_of_lane(points: &[P2]) -> Option<[P2; 2]> {
+    let lane = points.get(1..points.len().checked_sub(1)?)?;
+    Some([*lane.first()?, *lane.last()?])
+}
+
+/// Furthest from a place that a lane may end, metres.
+fn lane_end_limit_m(passage: &Passage) -> f64 {
+    passage.sweep_m().max(passage.width_m / 2.0) + REACH_IN_M
+}
+
+/// Where a robot can pull in to one place.
+struct Docks {
+    place: Place,
+    /// Half the length of the robot.
+    half_m: f64,
+    /// Nobody knows how long the robot is, so it stops as far in as the lane lets it.
+    any_length: bool,
+    step_m: f64,
+    /// Left and right of the long axis, then the two ends.
+    sides: [DockSide; 4],
+}
+
+/// The floor in front of one side of a place, in half cells: rows going out from
+/// the side, columns along it.
+struct DockSide {
+    columns: usize,
+    /// For a robot that comes in from this row, in the middle of this column: how
+    /// many rows next to the place it has to stay out of, because something is
+    /// there.
+    blocked: Vec<u16>,
+}
+
+impl Docks {
+    /// Where the middle of the robot stops when it pulls in straight from a point
+    /// of the lane. `None` when it does not get to the place from there.
+    fn stop(&self, from: P2) -> Option<P2> {
+        let area = &self.place.area;
+        let q = area.local(from);
+        let out = usize::from(q[0].abs() <= area.half[0]);
+        let (along, off) = (q[1 - out], q[out]);
+        let side = &self.sides[2 * (1 - out) + usize::from(off < 0.0)];
+        let far = off.abs() - area.half[out];
+        let index = |v: f64| (v >= 0.0).then_some(v as usize);
+        let row = index(far / self.step_m)?;
+        let column = index(((along + area.half[1 - out]) / self.step_m).round())?;
+        if column >= side.columns {
+            return None;
+        }
+        let blocked = side.blocked.get(row * side.columns + column)?;
+        let nose = f64::from(*blocked) * self.step_m + DOCK_GAP_M;
+        let mut middle = nose + self.half_m;
+        if self.any_length {
+            middle = middle.min(far);
+        } else if nose > AT_STATION_M || middle > far {
+            return None;
+        }
+        let at = off.signum() * (area.half[out] + middle);
+        Some(if out == 1 {
+            area.at(along, at)
+        } else {
+            area.at(at, along)
+        })
+    }
+}
+
 pub(crate) fn dist(a: P2, b: P2) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
@@ -611,21 +1061,20 @@ pub(crate) fn lerp(a: P2, b: P2, t: f64) -> P2 {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
+/// Distance from a point to a straight line between two others.
+fn dist_to_line(p: P2, a: P2, b: P2) -> f64 {
+    let along = [b[0] - a[0], b[1] - a[1]];
+    let len2 = along[0] * along[0] + along[1] * along[1];
+    let t = ((p[0] - a[0]) * along[0] + (p[1] - a[1]) * along[1]) / len2.max(1e-12);
+    dist(p, lerp(a, b, t.clamp(0.0, 1.0)))
+}
+
 /// Distance from a point to a rectangle. 0 inside it.
 pub(crate) fn distance_to(o: &Obb, p: P2) -> f64 {
     let q = o.local(p);
     (q[0].abs() - o.half[0])
         .max(0.0)
         .hypot((q[1].abs() - o.half[1]).max(0.0))
-}
-
-/// Point of a rectangle nearest to a point outside it.
-fn nearest_point(o: &Obb, p: P2) -> P2 {
-    let q = o.local(p);
-    o.at(
-        q[0].clamp(-o.half[0], o.half[0]),
-        q[1].clamp(-o.half[1], o.half[1]),
-    )
 }
 
 /// Whether two segments cross or touch.

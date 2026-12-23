@@ -5,6 +5,7 @@ use crate::concept::{
     ConceptError, ENDLESS_RAD, Part, STEEL_KG_M3, assumed, boxed, drum, link, module_mass_kg,
     motor_size_w, tube,
 };
+use crate::fit::LaneNeed;
 use crate::fleet::{STARTS_PER_TRIP, average_drive_w, battery_for_shift_wh};
 use crate::physics::{
     BRAKE_DECEL, CRR, Constant, DRIVE_ACCEL, DRIVE_EFFICIENCY, G, JOINT_SAFETY, MOBILE_AUX_W,
@@ -30,6 +31,7 @@ pub const SLOW_ZONE_SIDE_M: Constant = Constant {
 pub const CART_CONSTANTS: &[Constant] = &[STEEL_KG_M3, PACK_WH_PER_KG, TIP_SHARE, SLOW_ZONE_SIDE_M];
 
 const WHEEL_RADIUS_M: f64 = 0.10;
+pub(crate) const CART_NAME: &str = "Made-to-measure lift cart";
 
 /// What a cart has to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +47,10 @@ pub struct CartTask {
     pub one_way_m: f64,
     pub trips_per_h: f64,
     pub shift_h: f64,
+    /// Hours the battery has to last without a charger. One shift when nothing is
+    /// said.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub battery_h: Option<f64>,
     /// Work height at both ends, when both are known.
     pub work_heights_m: Option<[f64; 2]>,
 }
@@ -61,6 +67,12 @@ const STAND_LEG_M: f64 = 0.10;
 /// Free height between the lowered deck and a load on its stand, metres.
 const UNDER_LOAD_M: f64 = 0.02;
 
+/// Height above the floor for the underside of a load that a robot of this height
+/// drives in under, metres.
+pub fn stand_height_m(robot_height_m: f64) -> f64 {
+    robot_height_m + UNDER_LOAD_M
+}
+
 /// Free width a cart for this load needs, first with people walking past it
 /// and then in a slow zone, metres.
 pub fn cart_width_needs_m(load: &Load) -> [f64; 2] {
@@ -69,6 +81,47 @@ pub fn cart_width_needs_m(load: &Load) -> [f64; 2] {
         body + 2.0 * PERSON_CLEARANCE_M.value,
         body + 2.0 * SLOW_ZONE_SIDE_M.value,
     ]
+}
+
+/// Width a cart for this load gets where there is room for it, metres. A small
+/// load gets a cart of 0.6 m, which stands better. A cart that drives in under its
+/// load has to pass between the legs of the stand.
+fn best_width_m(load: &Load) -> f64 {
+    if load.mass_kg > BY_HAND_KG {
+        (load.size_m[0].min(load.size_m[1]) - 2.0 * STAND_LEG_M).max(MIN_CART_WIDTH_M)
+    } else {
+        0.60
+    }
+}
+
+/// Lanes to look for before the cart is drawn.
+pub(crate) fn cart_lane_need(load: &Load, people: bool) -> LaneNeed {
+    let [open, slow] = cart_width_needs_m(load);
+    LaneNeed {
+        body_m: best_width_m(load).max(load.size_m[0].min(load.size_m[1])),
+        open_m: if people { open } else { slow },
+        slow_m: Some(slow),
+    }
+}
+
+/// Free widths a drawn cart needs with this load on it.
+pub fn concept_lane_need(cart: &RobotConcept, load: &Load, people: bool) -> LaneNeed {
+    let body_m = cart.envelope_m[1].max(load.size_m[0].min(load.size_m[1]));
+    let slow = body_m + 2.0 * SLOW_ZONE_SIDE_M.value;
+    LaneNeed {
+        body_m,
+        open_m: if people {
+            body_m + 2.0 * PERSON_CLEARANCE_M.value
+        } else {
+            slow
+        },
+        slow_m: Some(slow),
+    }
+}
+
+/// Length of a cart for this load, metres.
+pub fn cart_length_m(load: &Load) -> f64 {
+    (load.size_m[0].max(load.size_m[1]) + 0.10).max(0.80)
 }
 
 /// Sizes a low cart that carries a load through the narrowest confirmed gap.
@@ -90,21 +143,10 @@ pub fn lift_cart(task: &CartTask) -> Result<RobotConcept, ConceptError> {
     } else {
         PERSON_CLEARANCE_M.value
     };
-    // The load rides lengthways. A small load gets a cart of 0.6 m, which stands
-    // better. A cart that drives in under its load has to pass between the legs
-    // of the stand.
-    let (long, wide) = (
-        task.load.size_m[0].max(task.load.size_m[1]),
-        task.load.size_m[0].min(task.load.size_m[1]),
-    );
+    // The load rides lengthways.
     let from_stand = task.load.mass_kg > BY_HAND_KG;
-    let best_width = if from_stand {
-        (wide - 2.0 * STAND_LEG_M).max(MIN_CART_WIDTH_M)
-    } else {
-        0.60
-    };
-    let width = best_width.min(task.narrowest_m - 2.0 * side);
-    let length = (long + 0.10).max(0.80);
+    let width = best_width_m(&task.load).min(task.narrowest_m - 2.0 * side);
+    let length = cart_length_m(&task.load);
     let speed = SHARED_SPEED_M_S.value;
 
     // A deck at bench height saves lifting, if the cart stays steady with it.
@@ -160,6 +202,7 @@ fn build_cart(
     let electronics_kg = 10.0;
     let lift_kg = 8.0 + 0.02 * load;
 
+    let battery_h = task.battery_h.unwrap_or(task.shift_h);
     let (mut battery_wh, mut wheel_kg) = (500.0, 4.0);
     let (mut own_kg, mut force, mut average) = (0.0, 0.0, 0.0);
     for _ in 0..50 {
@@ -184,7 +227,7 @@ fn build_cart(
             CRR.value,
             task.trips_per_h,
         );
-        battery_wh = (battery_for_shift_wh(average, task.shift_h) / 100.0).ceil() * 100.0;
+        battery_wh = (battery_for_shift_wh(average, battery_h) / 100.0).ceil() * 100.0;
         if settled {
             break;
         }
@@ -311,7 +354,7 @@ fn build_cart(
         if load > BY_HAND_KG {
             format!(
                 "Deck: {deck:.2} m high. The load has to wait on a stand at both ends, with its underside {:.2} m above the floor. The cart drives in under it and lifts it {:.0} mm. A pallet that is stacked on such a stand ends up that much higher too.",
-                deck + UNDER_LOAD_M,
+                stand_height_m(deck),
                 (DECK_STROKE_M - UNDER_LOAD_M) * 1e3
             )
         } else {
@@ -325,8 +368,12 @@ fn build_cart(
             task.slope_pct, JOINT_SAFETY.value
         ),
         format!(
-            "Battery: about {average:.0} W on average for {:.0} h. With 80 % of the pack in use and a worn pack at 80 %, that takes {battery_wh:.0} Wh.",
-            task.shift_h
+            "Battery: about {average:.0} W on average for {battery_h:.0} h. With 80 % of the pack in use and a worn pack at 80 %, that takes {battery_wh:.0} Wh. {}",
+            if task.battery_h.is_some() {
+                "There is no place for a charging station, so it has to last the whole day."
+            } else {
+                "It charges at a station when it runs low."
+            }
         ),
         format!(
             "Steady: tipping while braking or turning is held {tip:.1} times over. The least we accept is {}.",
@@ -337,7 +384,7 @@ fn build_cart(
     ];
     RobotConcept {
         id: format!("concept-{}", task.job_id),
-        name: "Made-to-measure lift cart".to_string(),
+        name: CART_NAME.to_string(),
         job_id: task.job_id.clone(),
         links,
         joints: vec![lift, left_axle, right_axle],

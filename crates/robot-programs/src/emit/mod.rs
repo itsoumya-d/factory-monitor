@@ -29,7 +29,7 @@ pub enum EmitError {
     HasErrors { findings: Vec<Finding> },
     /// The format is for another kind of robot.
     WrongRobot { robot_id: String, needs: String },
-    /// The format has no word for a step.
+    /// The format has no word for a step. Steps are counted from 0.
     NoSuchStep { step: usize, why: String },
 }
 
@@ -51,7 +51,10 @@ impl fmt::Display for EmitError {
                 write!(f, "This format is for {needs}, and {robot_id} is not one.")
             }
             Self::NoSuchStep { step, why } => {
-                write!(f, "Step {} cannot be exported. {why}", step + 1)
+                write!(
+                    f,
+                    "Step {step} cannot be exported. Steps are counted from 0. {why}"
+                )
             }
         }
     }

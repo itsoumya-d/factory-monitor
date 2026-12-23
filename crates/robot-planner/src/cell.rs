@@ -10,7 +10,7 @@ use crate::concept::ConceptError;
 use crate::kinematics::{
     CARRY_CLEARANCE_M, JointMove, ToolPose, arm_cycle, ik, link_poses, to_base, to_world, wrap,
 };
-use crate::lift_cart::cart_width_needs_m;
+use crate::lift_cart::{cart_length_m, cart_width_needs_m};
 use crate::physics::{ASSUMED, Constant};
 use crate::route::{Passage, RouteMap, dist, distance_to, lerp};
 use crate::types::{Job, JobKind, Load, RobotConcept, Route, Shape, SiteBrief};
@@ -457,7 +457,7 @@ fn ways_in_use(brief: &SiteBrief, map: &RouteMap) -> Vec<(Passage, Route)> {
     ways.filter_map(|(from, to, load)| {
         let body = load.size_m[0].min(load.size_m[1]);
         cart_width_needs_m(load).into_iter().find_map(|w| {
-            let passage = Passage::new(w, body);
+            let passage = Passage::new(w, body).with_length(cart_length_m(load));
             Some((passage, map.route(from, to, &passage).ok()?))
         })
     })

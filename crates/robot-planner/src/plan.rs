@@ -6,27 +6,31 @@ use crate::automation::{SHARE_CONSTANTS, automatable_share, stays_human, total_s
 use crate::cell::{
     PALLET_HEIGHT_M, ReachNeed, USUAL_WORK_HEIGHT_M, arm_for, foot, job_item, reach_need,
 };
-use crate::chargers::{CHARGER_CONSTANTS, ChargeNeed, place_chargers};
+use crate::chargers::{CHARGER_CONSTANTS, ChargeNeed, can_use, plan_chargers};
 use crate::column_arm::{COLUMN_ARM_CONSTANTS, gripper_mass_kg};
 use crate::concept::ConceptError;
 use crate::coverage::{NEEDED_DBM, WIFI_CONSTANTS, is_strong_enough, weakest_rssi_dbm};
 use crate::fit::{
-    Checked, OVERHANG, SCRUB_M2_PER_H, Site, TRUCK_TURN, check_all, lane_need, trip_s,
+    Checked, OVERHANG, SCRUB_M2_PER_H, Site, TRUCK_TURN, check_all, lane_need, loaded_length_m,
+    splash_proof, trip_s,
 };
-use crate::fleet::{STARTS_PER_TRIP, average_drive_w, chargers_needed, fleet_load, units_needed};
+use crate::fleet::{
+    STARTS_PER_TRIP, average_drive_w, chargers_needed, fleet_load, units_among_others, units_needed,
+};
 use crate::lift_cart::{
-    BY_HAND_KG, CART_CONSTANTS, CartTask, cart_width_needs_m, lift_cart, top_speed_m_s,
+    BY_HAND_KG, CART_CONSTANTS, CART_NAME, CartTask, cart_lane_need, cart_length_m,
+    concept_lane_need, lift_cart, stand_height_m, top_speed_m_s,
 };
 use crate::physics::{
-    ARM_CONSTANTS, ASSUMED, CELL_COST, CRR, Constant, DRIVE_ACCEL, DRIVE_EFFICIENCY,
+    ARM_CONSTANTS, ASSUMED, CELL_COST, CHARGER_USE, CRR, Constant, DRIVE_ACCEL, DRIVE_EFFICIENCY,
     FLEET_AVAILABILITY, MOBILE_AUX_W, MOBILE_CONSTANTS, MU_VACUUM_DRY, SHARED_SPEED_M_S,
     SLOW_ZONE_M_S, VACUUM_SAFETY, static_torque_nm, traction_force_n, vacuum_lift_n,
     vacuum_sideways_n,
 };
 use crate::route::{Passage, RouteMap};
 use crate::types::{
-    Assignment, Assumption, ChargerSite, Effort, Job, JobKind, Load, Proposal, RobotConcept,
-    RobotSpec, Route, SiteBrief, Verdict,
+    Assignment, Assumption, ChargerSite, Effort, Job, JobKind, Load, NoCharger, Proposal,
+    RobotConcept, RobotSpec, Route, SiteBrief, Verdict,
 };
 
 /// Charger power used when the maker gives none.
@@ -87,55 +91,51 @@ pub fn propose(layout: &ConfirmedLayout, brief: &SiteBrief, robots: &[RobotSpec]
             ArmPlan { concept, need }
         }));
     }
-    let site = Site {
-        layout,
-        brief,
-        map: &map,
-    };
-    let mut plans: Vec<Plan> = brief
-        .jobs
-        .iter()
-        .zip(arms)
-        .map(|(job, arm)| assign(job, arm, robots, &site, &mut warnings))
-        .collect();
+    let mut plans: Vec<Plan> = Vec::new();
+    let mut lanes = map.clone();
+    for (job, arm) in brief.jobs.iter().zip(arms) {
+        let site = Site {
+            layout,
+            brief,
+            map: &lanes,
+        };
+        let plan = assign(job, arm, robots, &site, &mut warnings);
+        if let Some((route, fleet)) = plan.assignment.route.as_ref().zip(plan.fleet.as_ref()) {
+            lanes = lanes.with_traffic_of(route, &fleet.passages);
+        }
+        plans.push(plan);
+    }
 
     for p in &mut plans {
-        if let Some(r) = &mut p.assignment.route {
+        let a = &mut p.assignment;
+        for r in a.route.iter_mut().chain(&mut a.concept_route) {
             r.min_rssi_dbm = weakest_rssi_dbm(layout, &brief.access_points, &r.points);
         }
     }
     warn_about_wifi(&plans, brief, &mut warnings);
     suggest_one_cart(&brief.jobs, &mut plans);
 
-    let fleets = fleets(&plans);
-    warn_about_sharing(&fleets, &mut warnings);
-    let mut chargers: Vec<ChargerSite> = Vec::new();
-    let mut connected_load_w = 0.0;
-    for f in &fleets {
-        let mut count = chargers_needed(f.units, f.average_w, f.charger_w);
-        if f.units > SPARE_CHARGER_ABOVE {
-            count += 1;
+    let bought = fleets(plans.iter().filter_map(|p| p.fleet.as_ref()));
+    warn_about_sharing(&bought, &mut warnings);
+    let instead = fleets(plans.iter().filter_map(|p| p.instead.as_ref()));
+    let mut power = Power::default();
+    for f in &bought {
+        power.add(f, &bought, layout, &map, &mut warnings);
+    }
+    for f in &instead {
+        power.add_instead(f, &instead, layout, &map);
+    }
+    let Power {
+        chargers,
+        no_charger,
+        mut connected_load_w,
+        ..
+    } = power;
+    let day_h = brief.shift_h * brief.shifts_per_day;
+    if day_h > brief.shift_h {
+        for p in &mut plans {
+            last_the_day(p, &no_charger, day_h);
         }
-        connected_load_w += f64::from(count) * f.charger_w;
-        let need = ChargeNeed {
-            serves: f.robot_ids.clone(),
-            robot_m: f.robot_m,
-            chargers: count,
-            lanes: f.lanes.clone(),
-        };
-        let spots = place_chargers(layout, &map, &need, chargers.len() + 1, &chargers);
-        if spots.len() < count as usize {
-            warnings.push(format!(
-                "{} needs {count} charging station{} and {}. A spot needs free floor in front of a wall, away from doors, stored goods, wet machines and the driving lane. Clear some wall, or choose another robot.",
-                f.name,
-                if count == 1 { "" } else { "s" },
-                match spots.len() {
-                    0 => "none fits".to_string(),
-                    n => format!("only {n} can be placed"),
-                }
-            ));
-        }
-        chargers.extend(spots);
     }
     connected_load_w += plans
         .iter()
@@ -155,6 +155,7 @@ pub fn propose(layout: &ConfirmedLayout, brief: &SiteBrief, robots: &[RobotSpec]
         assumptions: assumptions(brief, &assignments, robots),
         assignments,
         chargers,
+        no_charger,
         automated_share,
         connected_load_w,
         warnings,
@@ -171,6 +172,10 @@ struct ArmPlan {
 struct Plan {
     assignment: Assignment,
     fleet: Option<Fleet>,
+    /// Made-to-measure carts that could do the job instead of the chosen product.
+    instead: Option<Fleet>,
+    /// What the made-to-measure cart was sized for.
+    cart_task: Option<CartTask>,
 }
 
 #[derive(Clone)]
@@ -180,11 +185,15 @@ struct Fleet {
     name: String,
     /// Robots needed when the same robots do all jobs in the list.
     units: u32,
+    /// Robots that charge here. Carts are built for one job each.
+    built: u32,
     /// Work to do, in robots.
     load: f64,
     average_w: f64,
     charger_w: f64,
     robot_m: [f64; 2],
+    /// What it needs of a lane with its load on, the comfortable width first.
+    passages: Vec<Passage>,
     lanes: Vec<Vec<[f64; 2]>>,
     jobs: Vec<String>,
 }
@@ -209,6 +218,8 @@ fn assign(
                 chosen: None,
                 base: None,
                 units: 0,
+                concept_units: None,
+                concept_route: None,
                 route: None,
                 effort: None,
                 concept: None,
@@ -216,6 +227,8 @@ fn assign(
                 note,
             },
             fleet: None,
+            instead: None,
+            cart_task: None,
         };
     }
     let (arm, need) = arm.map_or((None, None), |a| (Some(a.concept), a.need));
@@ -242,15 +255,23 @@ fn assign(
         (c.candidate.clone(), c.route.take(), c.busy)
     });
 
-    let (concept, cart_route) = match (&job.kind, arm) {
+    let (concept, cart) = match (&job.kind, arm) {
         (JobKind::Move { .. }, _) => match cart_for(job, site) {
-            Ok((c, r)) => (Ok(c), Some(r)),
+            Ok((c, r, task)) => {
+                let fleet = cart_fleet(job, &c, &r, site);
+                (Ok(c), Some((r, task, fleet)))
+            }
             Err(e) => (Err(e), None),
         },
         (_, Some(arm)) => (arm, None),
         _ => (Err(ConceptError::NotOffered), None),
     };
+    let (cart_route, cart_task, cart_fleet) = match cart {
+        Some((r, task, fleet)) => (Some(r), Some(task), Some(fleet)),
+        None => (None, None, None),
+    };
 
+    let people = site.brief.people_share_aisles;
     let mut note = Vec::new();
     let mut units = 0;
     let mut effort = None;
@@ -276,11 +297,17 @@ fn assign(
                 ));
             }
             if drives_under {
-                note.push("It carries loads on its back, so ask the maker for a lift top, and put a stand at both ends for the load.".to_string());
+                let high = robot.height_mm.map_or(String::new(), |h| {
+                    let least = stand_height_m(h / 1000.0);
+                    format!(", with its underside at least {least:.2} m above the floor")
+                });
+                note.push(format!(
+                    "It carries loads on its back, so ask the maker for a lift top, and put a stand at both ends for the load{high}."
+                ));
             }
             fleet = r
                 .as_ref()
-                .map(|r| product_fleet(job, robot, r, average, (*busy, units)));
+                .map(|r| product_fleet(job, robot, r, average, (*busy, units), people));
         }
         if *busy < IDLE_BELOW {
             note.push(format!(
@@ -300,21 +327,10 @@ fn assign(
             "No robot in the catalogue passes every check, so here is a made-to-measure idea."
                 .to_string()
         });
-        units = 1;
+        units = cart_fleet.as_ref().map_or(1, |f| f.units);
         effort = Some(c.effort.clone());
-        if let (
-            JobKind::Move {
-                load, trips_per_h, ..
-            },
-            Some(r),
-        ) = (&job.kind, &cart_route)
-        {
-            let open = cart_width_needs_m(load)[0];
-            let load = cart_load(c, r, open, *trips_per_h, site);
-            units = load.1;
-            fleet = Some(cart_fleet(job, c, r, load));
-        }
-        route = cart_route;
+        fleet = cart_fleet.clone();
+        route = cart_route.clone();
     } else if matches!(
         job.kind,
         JobKind::Move { .. } | JobKind::Palletise { .. } | JobKind::Tend { .. }
@@ -347,6 +363,9 @@ fn assign(
         note.extend(arm_notes(job, site));
     }
 
+    let chosen_product = chosen.is_some();
+    let arm_or_cart = concept.as_ref().ok();
+    let concept_units = arm_or_cart.map(|_| cart_fleet.as_ref().map_or(1, |f| f.units));
     let possible = units > 0 || matches!(job.kind, JobKind::Inspect { .. });
     Plan {
         assignment: Assignment {
@@ -355,6 +374,8 @@ fn assign(
             base: need.filter(|_| chosen.is_some()).map(|n| n.base),
             chosen: chosen.map(|(c, _, _)| c.robot_id),
             units,
+            concept_units,
+            concept_route: cart_route,
             route,
             effort,
             concept: concept.ok(),
@@ -365,6 +386,8 @@ fn assign(
             },
             note: note.join(" "),
         },
+        instead: cart_fleet.filter(|_| chosen_product),
+        cart_task,
         fleet,
     }
 }
@@ -507,23 +530,31 @@ fn product_fleet(
     route: &Route,
     average_w: f64,
     (busy, units): (f64, u32),
+    people: bool,
 ) -> Fleet {
     let size = |v: Option<f64>| v.unwrap_or(1000.0) / 1000.0;
+    let robot_m = [size(robot.footprint_l_mm), size(robot.footprint_w_mm)];
+    let passages = job_item(job).and_then(|load| {
+        let dry_only = splash_proof(robot) != Some(true);
+        Some(lane_need(robot, &load, people)?.passages(loaded_length_m(robot, &load), dry_only))
+    });
     Fleet {
         robot_ids: vec![robot.id.clone()],
         name: format!("{} {}", robot.maker, robot.model),
         units,
+        built: units,
         load: busy,
         average_w,
         charger_w: robot.charge_power_w.unwrap_or(USUAL_CHARGER_W.value),
-        robot_m: [size(robot.footprint_l_mm), size(robot.footprint_w_mm)],
+        passages: passages.unwrap_or_default(),
+        robot_m,
         lanes: vec![route.points.clone()],
         jobs: vec![job.label.clone()],
     }
 }
 
 /// Designs a cart for a carrying job, with the route it will take.
-fn cart_for(job: &Job, site: &Site) -> Result<(RobotConcept, Route), ConceptError> {
+fn cart_for(job: &Job, site: &Site) -> Result<(RobotConcept, Route, CartTask), ConceptError> {
     let JobKind::Move {
         from,
         to,
@@ -534,17 +565,11 @@ fn cart_for(job: &Job, site: &Site) -> Result<(RobotConcept, Route), ConceptErro
         return Err(ConceptError::NotOffered);
     };
     let people = site.brief.people_share_aisles;
-    let [open, slow] = cart_width_needs_m(load);
-    let body = load.size_m[0].min(load.size_m[1]);
-    let try_width = |w: f64| site.map.route(from, to, &Passage::new(w, body));
-    let route = if people {
-        try_width(open).or_else(|_| try_width(slow))
-    } else {
-        try_width(slow)
-    }
-    .map_err(|e| ConceptError::NoRoute(e.to_string()))?;
+    let lanes = cart_lane_need(load, people).passages(cart_length_m(load), false);
+    let route = (site.map.first_route(from, to, &lanes))
+        .map_err(|e| ConceptError::NoRoute(e.to_string()))?;
     let work = |id: &str| site.layout.layout().station(id)?.work_height_m;
-    let concept = lift_cart(&CartTask {
+    let task = CartTask {
         job_id: job.id.clone(),
         load: *load,
         narrowest_m: route.min_width_m,
@@ -558,47 +583,188 @@ fn cart_for(job: &Job, site: &Site) -> Result<(RobotConcept, Route), ConceptErro
         one_way_m: route.length_m,
         trips_per_h: *trips_per_h,
         shift_h: site.brief.shift_h,
+        battery_h: None,
         work_heights_m: work(from).zip(work(to)).map(|(a, b)| [a, b]),
-    })?;
-    Ok((concept, route))
+    };
+    Ok((lift_cart(&task)?, route, task))
 }
 
-/// Share of one cart's time the job takes, and how many carts that means.
-fn cart_load(
-    c: &RobotConcept,
-    route: &Route,
-    open_width_m: f64,
-    trips_per_h: f64,
-    site: &Site,
-) -> (f64, u32) {
+/// Gives a cart that has no charger a battery for the whole day.
+fn last_the_day(plan: &mut Plan, no_charger: &[NoCharger], day_h: f64) {
+    let (Some(task), Some(cart)) = (&plan.cart_task, &mut plan.assignment.concept) else {
+        return;
+    };
+    if !no_charger.iter().any(|n| n.robot_id == cart.id) {
+        return;
+    }
+    let bigger = lift_cart(&CartTask {
+        battery_h: Some(day_h),
+        ..task.clone()
+    });
+    // The lane is the same, so only the weight of the battery could rule it out.
+    // Then the smaller one stays, and the simulation shows how long it lasts.
+    if let Ok(bigger) = bigger {
+        if plan.assignment.chosen.is_none() {
+            plan.assignment.effort = Some(bigger.effort.clone());
+        }
+        *cart = bigger;
+    }
+}
+
+fn cart_fleet(job: &Job, c: &RobotConcept, route: &Route, site: &Site) -> Fleet {
     let people = site.brief.people_share_aisles;
-    let open = if people { open_width_m } else { 0.0 };
+    let need = job_item(job).map(|load| (concept_lane_need(c, &load, people), load));
+    let trips_per_h = match &job.kind {
+        JobKind::Move { trips_per_h, .. } => *trips_per_h,
+        _ => 0.0,
+    };
+    let open = need.filter(|_| people).map_or(0.0, |(n, _)| n.open_m);
     let speed = top_speed_m_s(c).unwrap_or(SHARED_SPEED_M_S.value);
     let cycle = trip_s(route, speed, open, people, site.map);
-    (
-        fleet_load(trips_per_h, cycle, FLEET_AVAILABILITY.value, 1.0),
-        units_needed(trips_per_h, cycle, FLEET_AVAILABILITY.value),
-    )
-}
-
-fn cart_fleet(job: &Job, c: &RobotConcept, route: &Route, (load, units): (f64, u32)) -> Fleet {
+    let (available, average_w) = (FLEET_AVAILABILITY.value, c.effort.average_power_w);
+    let charger_w = USUAL_CHARGER_W.value;
+    let is_move = |j: &&Job| matches!(j.kind, JobKind::Move { .. });
+    let units = if site.brief.jobs.iter().filter(is_move).count() > 1 {
+        units_among_others(trips_per_h, cycle, available, average_w, charger_w)
+    } else {
+        units_needed(trips_per_h, cycle, available)
+    };
     Fleet {
         robot_ids: vec![c.id.clone()],
         name: c.name.clone(),
         units,
-        load,
-        average_w: c.effort.average_power_w,
-        charger_w: USUAL_CHARGER_W.value,
+        built: units,
+        load: fleet_load(trips_per_h, cycle, available, 1.0),
+        average_w,
+        charger_w,
         robot_m: [c.envelope_m[0], c.envelope_m[1]],
+        passages: need.map_or(Vec::new(), |(n, load)| {
+            n.passages(cart_length_m(&load), false)
+        }),
         lanes: vec![route.points.clone()],
         jobs: vec![job.label.clone()],
     }
 }
 
+/// Charging stations, and who has none.
+#[derive(Default)]
+struct Power {
+    chargers: Vec<ChargerSite>,
+    /// Share of its time that each charger is still free when carts are built
+    /// instead of bought robots.
+    free: Vec<f64>,
+    no_charger: Vec<NoCharger>,
+    connected_load_w: f64,
+}
+
+impl Power {
+    fn need(f: &Fleet, all: &[Fleet]) -> ChargeNeed {
+        let mut count = chargers_needed(f.built, f.average_w, f.charger_w);
+        if f.built > SPARE_CHARGER_ABOVE {
+            count += 1;
+        }
+        let others = all.iter().filter(|o| o.robot_ids != f.robot_ids);
+        ChargeNeed {
+            serves: f.robot_ids.clone(),
+            robot_m: f.robot_m,
+            chargers: count,
+            lanes: f.lanes.clone(),
+            passages: f.passages.clone(),
+            other_lanes: others
+                .flat_map(|o| {
+                    let body = o.passages.first().map_or(o.robot_m[1], |p| p.body_m);
+                    o.lanes.iter().map(move |l| (l.clone(), body / 2.0 + 0.1))
+                })
+                .collect(),
+        }
+    }
+
+    /// Finds chargers for a kind of robot that the plan suggests.
+    fn add(
+        &mut self,
+        f: &Fleet,
+        all: &[Fleet],
+        layout: &ConfirmedLayout,
+        map: &RouteMap,
+        warnings: &mut Vec<String>,
+    ) {
+        let need = Self::need(f, all);
+        self.connected_load_w += f64::from(need.chargers) * f.charger_w;
+        let next_id = self.chargers.len() + 1;
+        let found = plan_chargers(layout, map, &need, next_id, &self.chargers);
+        if let Some(missing) = found.missing {
+            warnings.push(format!(
+                "{} needs {} charging station{} and {}. {missing}. Clear some wall, or choose another robot.",
+                f.name,
+                need.chargers,
+                if need.chargers == 1 { "" } else { "s" },
+                match found.sites.len() {
+                    0 => "none fits".to_string(),
+                    n => format!("only {n} can be placed"),
+                }
+            ));
+            if found.sites.is_empty() {
+                self.lacks(f, &missing);
+            }
+        }
+        self.free.extend(found.sites.iter().map(|_| 1.0));
+        self.chargers.extend(found.sites);
+    }
+
+    /// Finds chargers for carts that could be built instead of a bought robot.
+    /// They may use a spot that is planned already, because only one of the two
+    /// kinds will be there.
+    fn add_instead(&mut self, f: &Fleet, all: &[Fleet], layout: &ConfirmedLayout, map: &RouteMap) {
+        let mut need = Self::need(f, all);
+        let busy = f64::from(f.built) * f.average_w / (f.charger_w * CHARGER_USE.value);
+        let share = busy / f64::from(need.chargers);
+        for (site, free) in self.chargers.iter_mut().zip(&mut self.free) {
+            if need.chargers > 0 && *free >= share && can_use(layout, map, &need, site) {
+                need.chargers -= 1;
+                *free -= share;
+                site.serves.extend(f.robot_ids.iter().cloned());
+                site.why.push(format!(
+                    "The {} for this job can charge here too, if you have it built instead: {}.",
+                    f.name.to_lowercase(),
+                    f.jobs.join("; ")
+                ));
+            }
+        }
+        let found_one = need.chargers < Self::need(f, all).chargers;
+        if need.chargers == 0 {
+            return;
+        }
+        let next_id = self.chargers.len() + 1;
+        let mut found = plan_chargers(layout, map, &need, next_id, &self.chargers);
+        for site in &mut found.sites {
+            site.why.push(format!(
+                "You need it only if you have the {} built.",
+                f.name.to_lowercase()
+            ));
+        }
+        if let Some(missing) = found
+            .missing
+            .filter(|_| found.sites.is_empty() && !found_one)
+        {
+            self.lacks(f, &missing);
+        }
+        self.free.extend(found.sites.iter().map(|_| 1.0 - share));
+        self.chargers.extend(found.sites);
+    }
+
+    fn lacks(&mut self, f: &Fleet, why: &str) {
+        self.no_charger
+            .extend(f.robot_ids.iter().map(|id| NoCharger {
+                robot_id: id.clone(),
+                why: why.to_string(),
+            }));
+    }
+}
+
 /// The same product on several jobs is one fleet that can share the work.
-fn fleets(plans: &[Plan]) -> Vec<Fleet> {
+fn fleets<'a>(of_jobs: impl Iterator<Item = &'a Fleet>) -> Vec<Fleet> {
     let mut out: Vec<Fleet> = Vec::new();
-    for f in plans.iter().filter_map(|p| p.fleet.as_ref()) {
+    for f in of_jobs {
         let same = |o: &&mut Fleet| {
             let alike = o.name == f.name
                 && o.robot_m
@@ -614,6 +780,7 @@ fn fleets(plans: &[Plan]) -> Vec<Fleet> {
                 }
                 o.average_w = o.average_w.max(f.average_w);
                 o.load += f.load;
+                o.built += f.built;
                 o.lanes.extend(f.lanes.iter().cloned());
                 o.jobs.extend(f.jobs.iter().cloned());
             }
@@ -623,6 +790,9 @@ fn fleets(plans: &[Plan]) -> Vec<Fleet> {
     for f in &mut out {
         // One "trip" an hour that takes the whole load of all jobs.
         f.units = units_needed(1.0, f.load * 3600.0, 1.0);
+        if f.name != CART_NAME {
+            f.built = f.units;
+        }
     }
     out
 }

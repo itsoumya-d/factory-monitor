@@ -183,7 +183,7 @@ pub struct Effort {
     pub energy_per_shift_wh: f64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChargerSite {
     pub id: String,
@@ -195,6 +195,15 @@ pub struct ChargerSite {
     /// Extra distance per charge visit.
     pub detour_m: f64,
     pub why: Vec<String>,
+}
+
+/// A mobile robot of the proposal that has no charger, and the reason.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct NoCharger {
+    pub robot_id: String,
+    /// One plain sentence without a full stop.
+    pub why: String,
 }
 
 /// A link of the made-to-measure robot, as a box or cylinder.
@@ -311,6 +320,13 @@ pub struct Assignment {
     #[cfg_attr(feature = "serde", serde(default))]
     pub base: Option<[f64; 3]>,
     pub units: u32,
+    /// How many of the made-to-measure robot the job takes.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub concept_units: Option<u32>,
+    /// Way of the made-to-measure cart, which is narrower than a bought robot and
+    /// can stop elsewhere. `None` for arms.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub concept_route: Option<Route>,
     pub route: Option<Route>,
     pub effort: Option<Effort>,
     /// Offered when nothing on the market fits, or as an alternative.
@@ -344,6 +360,9 @@ pub struct Proposal {
     pub provenance: Provenance,
     pub assignments: Vec<Assignment>,
     pub chargers: Vec<ChargerSite>,
+    /// Robots that a program may use and that no charger could be placed for.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub no_charger: Vec<NoCharger>,
     /// Share of today's handling minutes that can move to machines, 0 to 1.
     pub automated_share: f64,
     pub stays_human: Vec<HumanTask>,

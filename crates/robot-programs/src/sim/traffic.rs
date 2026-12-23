@@ -3,7 +3,10 @@
 //! A robot sets off only when the whole way to its next stop is free. That is
 //! simple and safe, and it costs time where robots meet.
 
-use super::{DT, Doing, Fault, Goal, ROBOT_GAP_M, Sim};
+use robot_planner::chargers::bay;
+
+use super::report::minutes;
+use super::{DT, Doing, Fault, Feed, Goal, ROBOT_GAP_M, Sim};
 use crate::context::{P2, dist, lerp};
 use crate::drive::{Drive, Strip, body, free_between, swept};
 use crate::grid::{Window, find_way, pull_straight};
@@ -16,10 +19,16 @@ const STUCK: u32 = (STUCK_S / DT) as u32;
 const WORTH_MOVING_M: f64 = 3.0;
 /// Fineness of the search for a way round other robots, metres.
 const STEP_ROUND_M: f64 = 0.25;
+/// Longest detour round another robot, metres. On a longer one it keeps other
+/// robots off the floor for longer than it would have waited.
+const DETOUR_M: f64 = 15.0;
 /// Time steps between two looks whether the way is free, and between two
 /// requests to make way.
-const LOOK_AGAIN: u32 = 5;
+pub(super) const LOOK_AGAIN: u32 = 5;
 const MAKE_WAY: u32 = 40;
+/// A robot that has made way for one that still cannot go on may be asked again
+/// by another after standing there for this long.
+const ASK_AGAIN: u32 = (10.0 / DT) as u32;
 
 impl Sim<'_> {
     /// Floor a robot will need, or stands on, until it stops the next time.
@@ -73,7 +82,10 @@ impl Sim<'_> {
                 let stop = self.errands[errand].stops.get(pc)?.as_ref()?;
                 Some(stop.0.stop)
             }
-            Goal::Charger(c) => Some(self.bay(c, self.errands[rover.fitted].unit.size_m)),
+            Goal::Charger(c) => {
+                let site = &self.world.proposal.chargers[c];
+                Some(bay(site, self.errands[rover.fitted].unit.size_m))
+            }
             Goal::Aside | Goal::Onward => None,
         }
     }
@@ -106,6 +118,10 @@ impl Sim<'_> {
             return self.set_off(r, goal, &way);
         };
         let rover = &mut self.rovers[r];
+        if rover.waits_for != Some(o) {
+            (rover.waits_for, rover.waits_since_s) = (Some(o), self.t);
+        }
+        let for_long = waited > STUCK && self.t - rover.waits_since_s > STUCK_S;
         if goal == Goal::Aside && waited > 2 * MAKE_WAY {
             // Somebody else got there first. Think again.
             (rover.yields_to, rover.blocked) = (None, 0);
@@ -124,32 +140,68 @@ impl Sim<'_> {
                 return false;
             }
             let to = way.last().copied().filter(|_| goal == Goal::Station);
-            let round = to.filter(|_| try_hard).and_then(|to| self.way_round(r, to));
+            let far = matches!(goal, Goal::Station | Goal::Charger(_)) && try_hard;
+            let end = way.last().copied().filter(|_| far);
+            let round = end.and_then(|end| self.way_round(r, end));
+            let round = round.filter(|w| length(w) <= length(&way) + DETOUR_M);
             if let Some(round) = round {
                 let floor = self.floor(r, &round, self.beyond(r, goal));
                 if self.blocker(r, &floor).is_none() {
                     return self.set_off(r, goal, &round);
                 }
             }
-            if let Some(part) = to.and_then(|_| self.free_part(r, &way)) {
+            if let Some(part) = to.and_then(|_| self.free_part(r, &way, o)) {
                 return self.set_off(r, Goal::Onward, &part);
             }
         }
-        let other = &self.rovers[o];
-        let flat = matches!(other.doing, Doing::Flat);
-        if waited > STUCK && other.still > STUCK && !flat {
+        if for_long && self.rovers[o].still > STUCK && self.is_jammed(o) {
+            let stands = |i: usize| {
+                let at = self.place(self.rovers[i].pose.at);
+                format!("{} stands {at}", self.name(i))
+            };
             self.report_once(
                 Severity::Error,
                 "deadlock",
                 format!(
-                    "Robots block each other: {} waits for {} and neither can go on. The first time was after {:.0} minutes. Let one of them wait somewhere else, or use fewer robots.",
+                    "Robots block each other: {} waits for {} and neither can go on. The first time was after {}. {}, and {}. Let one of them wait somewhere else, or use fewer robots.",
                     self.name(r),
                     self.name(o),
-                    (self.t - STUCK_S).max(0.0) / 60.0
+                    minutes(self.t - STUCK_S),
+                    stands(r),
+                    stands(o)
                 ),
             );
         }
         false
+    }
+
+    /// Whether the robots that this one waits for will never set off by themselves.
+    /// One that people keep standing, that charges, or that waits for goods which no
+    /// robot has to bring, goes on in a while.
+    fn is_jammed(&self, first: usize) -> bool {
+        let mut seen = Vec::new();
+        let mut at = first;
+        while !seen.contains(&at) {
+            seen.push(at);
+            let rover = &self.rovers[at];
+            let next = match rover.doing {
+                Doing::Ask { .. } => rover.waits_for,
+                Doing::Next => rover.yields_to,
+                Doing::Listen { .. } if self.waits_for_robots(at) => None,
+                _ => return false,
+            };
+            match next {
+                Some(o) => at = o,
+                None => return true,
+            }
+        }
+        true
+    }
+
+    /// Whether the goods a robot waits for come from other robots.
+    fn waits_for_robots(&self, r: usize) -> bool {
+        let errand = self.rovers[r].task.map(|t| &self.errands[t.0]);
+        errand.is_some_and(|e| e.feed == Feed::Stock)
     }
 
     fn set_off(&mut self, r: usize, goal: Goal, way: &[P2]) -> bool {
@@ -163,7 +215,7 @@ impl Sim<'_> {
         let drive = Drive::along(way, &errand.unit, wish, self.world);
         let rover = &mut self.rovers[r];
         rover.doing = Doing::Drive { goal, drive };
-        (rover.here, rover.blocked) = (None, 0);
+        (rover.here, rover.blocked, rover.waits_for) = (None, 0, None);
         true
     }
 
@@ -196,7 +248,8 @@ impl Sim<'_> {
     /// Way round all other robots and the floor they need, with room to turn.
     fn way_round(&self, r: usize, to: P2) -> Option<Vec<P2>> {
         let at = self.rovers[r].pose.at;
-        let room = self.errands[self.rovers[r].fitted].unit.sweep_m();
+        let unit = &self.errands[self.rovers[r].fitted].unit;
+        let room = unit.sweep_m();
         let others = (0..self.rovers.len()).filter(|o| *o != r);
         let claims: Vec<Strip> = others.flat_map(|o| self.claim(o)).collect();
         let map = &self.world.map;
@@ -206,7 +259,8 @@ impl Sim<'_> {
                 b: p,
                 r: room + ROBOT_GAP_M,
             };
-            map.clearance_at(p) >= room && free_between(&[circle], &claims) > 0.0
+            let dry = !unit.dry_only || !map.is_wet(p);
+            dry && map.clearance_at(p) >= room && free_between(&[circle], &claims) > 0.0
         };
         let size = self.world.layout.layout().bounds.size();
         let hall = Window {
@@ -217,10 +271,23 @@ impl Sim<'_> {
         Some(pull_straight(&way, &open))
     }
 
+    /// The lane a robot drives next, once it is done where it is.
+    fn next_lane(&self, r: usize) -> &[P2] {
+        let Some((errand, pc)) = self.rovers[r].task else {
+            return &[];
+        };
+        let stops = &self.errands[errand].stops;
+        let mut coming = stops[pc.min(stops.len())..].iter().chain(stops).flatten();
+        coming.next().map_or(&[], |(_, lane)| lane)
+    }
+
     /// Longest first part of a way that no other robot needs. `None` when it is
-    /// not worth the trouble.
-    fn free_part(&self, r: usize, way: &[P2]) -> Option<Vec<P2>> {
-        let length: f64 = way.windows(2).map(|w| dist(w[0], w[1])).sum();
+    /// not worth the trouble. `o` is the robot in the way: it has to get out past
+    /// the one that waits for its place.
+    fn free_part(&self, r: usize, way: &[P2], o: usize) -> Option<Vec<P2>> {
+        let unit = &self.errands[self.rovers[o].fitted].unit;
+        let out = swept(self.next_lane(o), unit, ROBOT_GAP_M);
+        let length = length(way);
         let map = &self.world.map;
         let room = self.errands[self.rovers[r].fitted].unit.sweep_m();
         [0.8, 0.6, 0.4, 0.2]
@@ -228,7 +295,14 @@ impl Sim<'_> {
             .map(|share| share * length)
             .take_while(|l| *l >= WORTH_MOVING_M)
             .map(|l| first_part(way, l))
-            .filter(|part| part.last().is_some_and(|p| map.clearance_at(*p) > room))
+            .filter(|part| {
+                part.last()
+                    .is_some_and(|p| map.clearance_at(*p) > room && self.may_wait_at(*p, room))
+            })
+            .filter(|part| {
+                let end = self.floor(r, &part[part.len() - 1..], None);
+                free_between(&end, &out) > 0.0
+            })
             .find(|part| self.blocker(r, &self.floor(r, part, None)).is_none())
     }
 
@@ -240,7 +314,13 @@ impl Sim<'_> {
             Doing::Next | Doing::Ask { .. } | Doing::Listen { .. }
         );
         let stays = self.options.faults.contains(&Fault::NeverMakeWay);
-        if !waits || stays || other.yields_to.is_some() {
+        // Or else two robots wait for a third one that waits for them.
+        let just_made_way = other.yields_to.is_some() && other.still < ASK_AGAIN;
+        // One that is loaded and wants to leave goes before one that comes for more.
+        let me = &self.rovers[for_robot];
+        let leaves = matches!(other.doing, Doing::Ask { goal, .. } if goal == Goal::Station);
+        let goes_first = leaves && other.loaded && !me.loaded && me.blocked < STUCK;
+        if !waits || stays || just_made_way || goes_first {
             return;
         }
         let (at, fitted) = (other.pose.at, other.fitted);
@@ -298,16 +378,20 @@ impl Sim<'_> {
         };
     }
 
-    /// Open floor with room for a robot to turn, the nearest first.
-    fn spots_near(&self, r: usize) -> Vec<P2> {
+    /// Open floor with room for a robot to turn, the nearest first. Floor beside
+    /// doors and places where people work comes last: somebody who stands there
+    /// would hold the robot, and the robot would hold them.
+    pub(super) fn spots_near(&self, r: usize) -> Vec<P2> {
         let rover = &self.rovers[r];
-        let (at, room) = (
-            rover.pose.at,
-            self.errands[rover.fitted].unit.sweep_m() + ROBOT_GAP_M,
-        );
+        let (at, unit) = (rover.pose.at, &self.errands[rover.fitted].unit);
+        let (map, room) = (&self.world.map, unit.sweep_m() + ROBOT_GAP_M);
         let mut spots = self.spots.clone();
-        spots.retain(|p| self.world.map.clearance_at(*p) > room);
-        spots.sort_by(|a, b| dist(*a, at).total_cmp(&dist(*b, at)));
+        spots.retain(|p| map.clearance_at(*p) > room && !(unit.dry_only && map.is_wet(*p)));
+        let key = |p: &P2| (!self.may_wait_at(*p, room), dist(*p, at));
+        spots.sort_by(|a, b| {
+            let ((bad_a, far_a), (bad_b, far_b)) = (key(a), key(b));
+            bad_a.cmp(&bad_b).then(far_a.total_cmp(&far_b))
+        });
         spots
     }
 
@@ -337,6 +421,10 @@ impl Sim<'_> {
             }
         }
     }
+}
+
+pub(super) fn length(way: &[P2]) -> f64 {
+    way.windows(2).map(|w| dist(w[0], w[1])).sum()
 }
 
 /// The first `length` metres of a way.

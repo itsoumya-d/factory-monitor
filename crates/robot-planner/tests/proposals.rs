@@ -4,15 +4,22 @@
 use std::sync::OnceLock;
 
 use robot_planner::cell::{arm_cell, foot, items_per_pallet, layer_pattern};
-use robot_planner::chargers::{clear_area, gate, parking_area};
+use robot_planner::chargers::{clear_area, gate, parking_area, way_in};
 use robot_planner::demo::{CASE_12_X_1_L, PALLET_M, brief_for};
-use robot_planner::fit::{Site, candidates};
+use robot_planner::fit::{Site, candidates, lane_need, loaded_length_m};
 use robot_planner::kinematics::{arm_cycle, fk, ik, link_poses, to_world};
+use robot_planner::lift_cart::{cart_length_m, concept_lane_need};
 use robot_planner::propose;
 use robot_planner::route::{Passage, RouteError, RouteMap, WET_ZONE_M};
 use robot_planner::testdata::robots;
-use robot_planner::types::{Candidate, Check, Job, JobKind, Load, Proposal, SiteBrief, Verdict};
-use site_scan::scene::{PRESETS, Scene, SceneBox, confirm_simulated, preset, truth_layout};
+use robot_planner::types::{
+    Assignment, Candidate, Check, Job, JobKind, Load, Proposal, Route, SiteBrief, Verdict,
+};
+use site_scan::extract::{ScanOptions, reconstruct};
+use site_scan::scene::{
+    NoiseModel, PRESETS, Scene, SceneBox, apply_labels, confirm_simulated, preset, render_depth,
+    truth_layout,
+};
 use site_scan::session::{Answer, ConfirmedLayout, ScanSession};
 use site_scan::types::{Cell, Obb, Rect, StationKind};
 
@@ -32,6 +39,81 @@ fn plan(name: &str) -> &'static Planned {
         let brief = brief_for(name).unwrap();
         let proposal = propose(&layout, &brief, &robots());
         (layout, brief, proposal)
+    })
+}
+
+/// A scene as noisy cameras see it, with two lengths of the hall taped.
+fn scanned(name: &str, seed: u64) -> ConfirmedLayout {
+    let scene = preset(name).unwrap();
+    let noise = NoiseModel {
+        rel_sigma: 0.015,
+        scale_bias: 1.13,
+        hole_rate: 0.03,
+        seed,
+    };
+    let views: Vec<_> = scene
+        .cameras
+        .iter()
+        .map(|c| render_depth(&scene, c, &noise))
+        .collect();
+    let options = ScanOptions {
+        site: scene.name.clone(),
+        ..ScanOptions::default()
+    };
+    let mut layout = reconstruct(&views, &options).unwrap();
+    apply_labels(&mut layout, &scene);
+    let mut session = ScanSession::new(layout, 0.15);
+    for (id, metres) in [
+        ("room:length", scene.size[0]),
+        ("room:width", scene.size[1]),
+    ] {
+        session.answer(id, Answer::Measured(metres)).unwrap();
+    }
+    session.finalise().unwrap()
+}
+
+fn scanned_plan(name: &str, seed: u64) -> Planned {
+    let (layout, brief) = (scanned(name, seed), brief_for(name).unwrap());
+    let p = propose(&layout, &brief, &robots());
+    (layout, brief, p)
+}
+
+/// Plan of the workshop as one set of noisy pictures shows it.
+fn scanned_workshop() -> &'static Planned {
+    static PLAN: OnceLock<Planned> = OnceLock::new();
+    PLAN.get_or_init(|| scanned_plan("workshop", 3))
+}
+
+/// Way of the robot a job got, or of the made-to-measure cart instead of it, and
+/// its length and width with its load on.
+fn driven<'a>(a: &'a Assignment, brief: &SiteBrief, cart: bool) -> Option<(&'a Route, [f64; 2])> {
+    let job = brief.jobs.iter().find(|j| j.id == a.job_id)?;
+    let JobKind::Move { load, .. } = &job.kind else {
+        return None;
+    };
+    let (route, [long, wide]) = match a.chosen.as_ref().filter(|_| !cart) {
+        Some(id) => {
+            let all = robots();
+            let r = all.iter().find(|r| r.id == *id)?;
+            (&a.route, [r.footprint_l_mm? / 1e3, r.footprint_w_mm? / 1e3])
+        }
+        None => {
+            let e = a.concept.as_ref()?.envelope_m;
+            (&a.concept_route, [e[0], e[1]])
+        }
+    };
+    let (a, b) = (load.size_m[0], load.size_m[1]);
+    let size = [long.max(a.max(b)), wide.max(a.min(b))];
+    Some((route.as_ref()?, size))
+}
+
+/// Floor a robot takes up when it stands at the first or the last point of a route.
+fn docked(points: &[[f64; 2]], [long, wide]: [f64; 2]) -> [Obb; 2] {
+    let n = points.len();
+    [(points[0], points[1]), (points[n - 1], points[n - 2])].map(|(stop, lane)| Obb {
+        center: stop,
+        half: [long / 2.0, wide / 2.0],
+        yaw: (stop[1] - lane[1]).atan2(stop[0] - lane[0]),
     })
 }
 
@@ -502,6 +584,211 @@ fn robots_that_cannot_stand_water_keep_away_from_wet_machines() {
     }
 }
 
+/// On the true map and on a scanned one, where edges stick out by a few centimetres.
+#[test]
+fn robots_pull_in_and_turn_without_touching_anything() {
+    let halls: Vec<&Planned> = PRESETS.iter().map(|n| plan(n)).collect();
+    let seen = halls.into_iter().chain([scanned_workshop()]).map(pulls_in);
+    assert!(seen.sum::<u32>() >= 25);
+}
+
+/// The same on many scans of every hall. The program tests drive in one scan of the
+/// large plant each time.
+#[test]
+#[ignore = "takes a few minutes"]
+fn robots_pull_in_and_turn_on_many_scans() {
+    for name in PRESETS {
+        for seed in 1..=7 {
+            assert!(pulls_in(&scanned_plan(name, seed)) >= 4, "{name} {seed}");
+        }
+    }
+}
+
+/// Checks both ends of every way, and says how many there were.
+fn pulls_in((layout, brief, p): &Planned) -> u32 {
+    let mut seen = 0;
+    let l = layout.layout();
+    let all = p.assignments.iter().flat_map(|a| {
+        let both = [false, true].into_iter();
+        both.filter_map(move |cart| Some((a, driven(a, brief, cart)?)))
+    });
+    for (a, (route, size)) in all {
+        seen += 1;
+        for body in docked(&route.points, size) {
+            for q in points_in(&body) {
+                assert_ne!(l.grid.at(q), Cell::Occupied, "{} stands in {q:?}", a.job_id);
+            }
+            for s in &l.stations {
+                let inside = points_in(&body).iter().any(|q| s.footprint.contains(*q));
+                assert!(!inside, "{} stands inside {}", a.job_id, s.id);
+            }
+        }
+        let turns = size[0].hypot(size[1]) / 2.0;
+        for end in [route.points[1], route.points[route.points.len() - 2]] {
+            for i in 0..360 {
+                let (s, c) = f64::from(i).to_radians().sin_cos();
+                let q = [end[0] + turns * c, end[1] + turns * s];
+                assert_ne!(
+                    l.grid.at(q),
+                    Cell::Occupied,
+                    "{} turns into {q:?}",
+                    a.job_id
+                );
+            }
+        }
+    }
+    seen
+}
+
+#[test]
+fn robots_on_different_jobs_load_side_by_side() {
+    for (name, cart) in [
+        ("bottling_plant", false),
+        ("large_plant", false),
+        ("bottling_plant", true),
+        ("large_plant", true),
+    ] {
+        let (_, brief, p) = plan(name);
+        let stands: Vec<(&str, Obb)> = p
+            .assignments
+            .iter()
+            .filter_map(|a| Some((a.job_id.as_str(), driven(a, brief, cart)?)))
+            .flat_map(|(job, (route, size))| docked(&route.points, size).map(|e| (job, e)))
+            .collect();
+        for (i, (job, a)) in stands.iter().enumerate() {
+            for (other, b) in &stands[..i] {
+                let gap = gap_between(a, b);
+                assert!(job == other || gap >= 0.29, "{job} and {other}: {gap:.2} m");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_length_of_a_robot_counts_where_it_stops_and_where_it_turns() {
+    let map = RouteMap::new(&two_rooms_with(3.0));
+    let lane = Passage::new(0.8, 0.6);
+    // The machine on the left ends at x 3.0. The nose stops 5 cm in front of it,
+    // give or take one square of the map.
+    for long in [1.0, 2.0] {
+        let route = map.route("left", "right", &lane.with_length(long)).unwrap();
+        let nose = route.points[0][0] - long / 2.0;
+        assert!((3.0..=3.15).contains(&nose), "{long}: {nose}");
+    }
+    // Between machine and wall there are 4.5 m. A robot of 5 m drives through every
+    // gap here and cannot turn round.
+    match map.route("left", "right", &lane.with_length(5.0)) {
+        Err(RouteError::TooNarrow {
+            need_m,
+            have_m,
+            place,
+        }) => {
+            assert!((need_m - 5.0_f64.hypot(0.6)).abs() < 1e-9);
+            // 4.5 m between the machine and the block, a little more beside them.
+            assert!((4.3..need_m).contains(&have_m), "{have_m}");
+            assert!(place.unwrap().contains("turn in front of left"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Bought robots and the made-to-measure ones offered beside them.
+#[test]
+fn every_mobile_robot_has_a_charger_it_can_reach_or_a_reason() {
+    let (mut with, mut without) = (0, 0);
+    let halls = PRESETS.iter().map(|name| (*name, plan(name)));
+    for (name, (layout, brief, p)) in halls.chain([("scan", scanned_workshop())]) {
+        let map = RouteMap::for_proposal(layout, p);
+        for (job, a) in brief.jobs.iter().zip(&p.assignments) {
+            let JobKind::Move { load, .. } = &job.kind else {
+                continue;
+            };
+            let people = brief.people_share_aisles;
+            let all = robots();
+            let bought = a.chosen.as_ref().map(|id| {
+                let r = all.iter().find(|r| r.id == *id).unwrap();
+                let size = [
+                    r.footprint_l_mm.unwrap() / 1e3,
+                    r.footprint_w_mm.unwrap() / 1e3,
+                ];
+                let need = lane_need(r, load, people).unwrap();
+                (id, size, need.passages(loaded_length_m(r, load), false))
+            });
+            let cart = a.concept.as_ref().map(|c| {
+                let need = concept_lane_need(c, load, people);
+                let size = [c.envelope_m[0], c.envelope_m[1]];
+                (&c.id, size, need.passages(cart_length_m(load), false))
+            });
+            for (id, size, lanes) in bought.into_iter().chain(cart) {
+                let mut mine = p
+                    .chargers
+                    .iter()
+                    .filter(|c| c.serves.contains(id))
+                    .peekable();
+                if mine.peek().is_none() {
+                    let n = p.no_charger.iter().find(|n| n.robot_id == *id);
+                    assert!(
+                        n.is_some_and(|n| n.why.len() > 30),
+                        "{name} {id} has no reason"
+                    );
+                    without += 1;
+                    continue;
+                }
+                for c in mine {
+                    with += 1;
+                    let way = way_in(&map, c, size).expect("room to turn");
+                    let turns = size[0].hypot(size[1]) / 2.0;
+                    for i in 0..360 {
+                        let (s, co) = f64::from(i).to_radians().sin_cos();
+                        let q = [way[0][0] + turns * co, way[0][1] + turns * s];
+                        assert_eq!(layout.layout().grid.at(q), Cell::Free, "{name} {id}");
+                    }
+                    let is_cart = a.concept.as_ref().is_some_and(|cart| cart.id == *id);
+                    let route = if is_cart { &a.concept_route } else { &a.route };
+                    let points = &route.as_ref().unwrap().points;
+                    for end in [points[1], points[points.len() - 2]] {
+                        for [from, to] in [[end, way[0]], [way[0], end]] {
+                            let mut lanes = lanes.iter();
+                            assert!(
+                                lanes.any(|lane| map.way(from, to, lane).is_some()),
+                                "{name} {id} does not get from {from:?} to {to:?}, {}",
+                                c.id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        with >= 15 && without >= 2,
+        "{with} with and {without} without"
+    );
+}
+
+/// A robot that got somewhere has to get back.
+#[test]
+fn every_way_there_is_a_way_back() {
+    let (layout, _, p) = scanned_workshop();
+    let map = RouteMap::for_proposal(layout, p);
+    let cart = Passage::new(0.75, 0.55).with_length(0.8);
+    let min = layout.layout().bounds.min;
+    let half_metres = |n: u32| (1..n).map(|i| 0.5 * f64::from(i));
+    let spots: Vec<[f64; 2]> = half_metres(20)
+        .flat_map(|x| half_metres(16).map(move |y| [min[0] + x, min[1] + y]))
+        .filter(|q| map.clearance_at(*q) > 0.6)
+        .collect();
+    let mut found = 0;
+    for (i, a) in spots.iter().enumerate() {
+        for b in &spots[..i] {
+            let [there, back] = [[a, b], [b, a]].map(|[a, b]| map.way(*a, *b, &cart).is_some());
+            assert_eq!(there, back, "{a:?} and {b:?}");
+            found += u32::from(there);
+        }
+    }
+    assert!(found > 1000, "{found}");
+}
+
 #[test]
 fn chargers_keep_every_siting_rule() {
     let size = |p: &Proposal, id: &str| {
@@ -599,10 +886,35 @@ fn a_charger_that_fits_nowhere_is_reported_not_squeezed_in() {
         scene.boxes.push(rack);
     }
     let layout = confirm_simulated(truth_layout(&scene), &scene).unwrap();
-    let p = propose(&layout, &small_brief(true), &robots());
+    let mut brief = small_brief(true);
+    let p = propose(&layout, &brief, &robots());
     assert!(p.assignments[0].units > 0);
     assert!(p.chargers.is_empty());
     assert!(p.warnings.iter().any(|w| w.contains("charging station")));
+    // Both the bought robot and the cart are told why.
+    assert_eq!(p.no_charger.len(), 2);
+    assert!(
+        p.no_charger.iter().all(|n| n.why.contains("No wall has")),
+        "{:?}",
+        p.no_charger
+    );
+
+    // Without a charger the battery of a cart has to last for all shifts, not one.
+    let cart = |p: &Proposal| p.assignments[0].concept.clone().unwrap();
+    let lasts_h = |p: &Proposal| {
+        let c = cart(p);
+        0.8 * 0.8 * c.battery_wh.unwrap() / c.effort.average_power_w
+    };
+    assert!((8.0..9.0).contains(&lasts_h(&p)), "{}", lasts_h(&p));
+    brief.shifts_per_day = 2.0;
+    let two = propose(&layout, &brief, &robots());
+    assert!((16.0..17.0).contains(&lasts_h(&two)), "{}", lasts_h(&two));
+    assert!(cart(&two).total_mass_kg > cart(&p).total_mass_kg);
+    let why = cart(&two).reasons.join(" ");
+    assert!(
+        why.contains("for 16 h") && why.contains("the whole day"),
+        "{why}"
+    );
 }
 
 #[test]
