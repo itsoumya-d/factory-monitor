@@ -219,9 +219,11 @@ export class ApiEngine implements Engine {
         body: JSON.stringify(params),
         signal: this.abort.signal,
       });
+      if (res.status === 401) throw new NoEngine("The server wants a key.");
       answer = (await res.json()) as Answer;
     } catch (e) {
       if ((e as Error).name === "AbortError") throw new Cancelled();
+      if (e instanceof NoEngine) throw e;
     }
     const known = answer !== null && typeof answer === "object";
     if (!known || !("ok" in answer! || typeof (answer as { error?: unknown }).error === "string")) {

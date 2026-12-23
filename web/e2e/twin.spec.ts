@@ -86,11 +86,10 @@ test("factory twin from a photo: marks, checks, work, robots", async ({ page }, 
     await page.getByTestId(next).click();
   }
 
-  // The rig in the made-up photo is 1.70 m high.
-  await expect(page.getByRole("heading", { name: /I make the leak test rig 1\.(69|70|71) m high/ })).toBeVisible({ timeout: 30_000 });
+  // One length each way along the floor, so that a taped side typed wrong shows.
+  await expect(page.getByText("Check 2 sizes with a tape, one each way")).toBeVisible({ timeout: 30_000 });
   await page.getByTestId("read-tape").click();
-  // A height alone can't show a taped side that was typed wrong, so the floor is asked too.
-  await expect(page.getByText("Now check one length along the floor:")).toBeVisible();
+  await expect(page.getByText("One more from the tape:")).toBeVisible();
   await page.getByTestId("read-tape").click();
   await page.getByTestId("to-work").click();
   await page.getByLabel("What is moved?").fill("purifiers");

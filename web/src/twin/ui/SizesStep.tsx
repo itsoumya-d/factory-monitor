@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { App, AppState } from "../app";
-import { FLOOR_CHECK, findSize, floorChecks, fromPhoto, isScale, openQuestions } from "../app";
+import { findSize, fromPhoto, isScale, openQuestions } from "../app";
 import { metres, parseMetres, plural } from "../format";
 import type { MeasureKind, Measurement } from "../types";
 import { claim, doubt, gapTo, whyAsk } from "../words";
@@ -149,7 +149,7 @@ export function SizesStep({ app, s }: { app: App; s: AppState }) {
   if (!site) return null;
   if (s.thing) return <Thing app={app} s={s} />;
   const open = openQuestions(s);
-  const q = [...floorChecks(site), ...site.questions].find((x) => x.measurement_id === s.size) ?? null;
+  const q = site.questions.find((x) => x.measurement_id === s.size) ?? null;
   const m = findSize(site, s.size);
   const sized = site.sizes_confirmed;
   const scale = open.filter(isScale);
@@ -180,9 +180,8 @@ export function SizesStep({ app, s }: { app: App; s: AppState }) {
           </button>
         </div>
       )}
-      {!sized && q && <p className="tw-count">{!isScale(q) ? "Check one size with a tape, so that I know my sizes are true:" : scale.length > 1 ? "I need two sizes from a tape. First:" : "One more from the tape:"}</p>}
-      {sized && q?.why === FLOOR_CHECK && <p className="tw-count">Now check one length along the floor:</p>}
-      {sized && gaps.length > 0 && q && q.why !== FLOOR_CHECK && <p className="tw-count">The model has its true size. {gaps.length === 1 ? "One more size decides" : "These sizes decide"} which robots fit:</p>}
+      {!sized && q && <p className="tw-count">{!isScale(q) && open.length > 1 ? `Check ${open.length} sizes with a tape, one each way, so that I know mine are true. First:` : scale.length > 1 ? "I need two sizes from a tape. First:" : "One more from the tape:"}</p>}
+      {sized && gaps.length > 0 && q && <p className="tw-count">The model has its true size. {gaps.length === 1 ? "One more size decides" : "These sizes decide"} which robots fit:</p>}
       {m && (q || !sized) ? (
         <Ask app={app} s={s} m={m} why={q ? whyAsk(q) : null} onSkip={sized ? () => app.skip(m.id) : undefined} />
       ) : m ? (

@@ -198,6 +198,20 @@ struct Fit {
     disputed: Vec<(Option<usize>, f64)>,
 }
 
+/// A length still to be taped to check one marked photo.
+#[derive(Debug, Clone, Copy)]
+struct Check<'a> {
+    photo: &'a str,
+    /// Along x (0) or y (1) of the floor. `None` when the photo shows only heights.
+    axis: Option<usize>,
+}
+
+/// Whether a size lies on the floor and far enough along an axis to show that the
+/// map is stretched that way. A diagonal does for both.
+fn runs_along(m: &Measurement, axis: usize) -> bool {
+    crate::math::unit(crate::math::sub(m.line[1], m.line[0])).is_some_and(|d| d[axis].abs() >= 0.5)
+}
+
 /// Best scale for pairs of (scan, said, sigma), in the least-squares sense.
 fn best_scale(pairs: impl Iterator<Item = (f64, f64, f64)>) -> (f64, f64) {
     let (mut num, mut den) = (0.0, 0.0);
@@ -244,7 +258,7 @@ impl ScanSession {
     ///
     /// Three things differ from a depth scan. Every size has its own error instead of
     /// one grid cell for all. The taped marks on the floor already are one tape
-    /// reading, so one more settles a photo, but each photo needs its own. And the
+    /// reading, so each photo needs one more along each direction of its floor. And the
     /// cameras have no say of their own about the scale, since it was typed in: when
     /// the new reading clashes with the old, both are named.
     pub(crate) fn from_marked(layout: Layout, marked: Marked) -> Self {
@@ -533,7 +547,8 @@ impl ScanSession {
                 })
             })
             .collect();
-        let mut missing: Vec<Option<&str>> = self.unchecked(&fit).into_iter().map(Some).collect();
+        let mut missing: Vec<Option<Check<'_>>> =
+            self.unchecked(&fit).into_iter().map(Some).collect();
         if missing.is_empty() {
             missing = vec![None; NEED_TAPED.saturating_sub(fit.agreed)];
         }
@@ -580,19 +595,43 @@ impl ScanSession {
         self.marked.as_ref()?.sizes.get(id)
     }
 
-    /// Marked photos that some size was read from and no tape reading has checked yet.
-    fn unchecked(&self, fit: &Fit) -> BTreeSet<&str> {
-        fn photos<'a>(notes: impl Iterator<Item = &'a SizeNote>) -> impl Iterator<Item = &'a str> {
-            notes.flat_map(|n| n.photos.iter().map(String::as_str))
-        }
-        let all = self.marked.iter().flat_map(|m| m.sizes.values());
-        let taped = fit
-            .trusted
-            .iter()
-            .filter_map(|&i| self.note(&self.given.get(i)?.id));
-        let mut open: BTreeSet<&str> = photos(all).collect();
-        for photo in photos(taped) {
-            open.remove(photo);
+    /// What tape readings have not checked yet: for each marked photo, a length along
+    /// each direction of the floor. A side of the rectangle that was typed wrong
+    /// stretches its photo one way only, and a height or a length the other way hides
+    /// that. Even a vague size serves here, because such slips are large.
+    fn unchecked(&self, fit: &Fit) -> Vec<Check<'_>> {
+        let Some(marked) = &self.marked else {
+            return Vec::new();
+        };
+        let sizes = self.stretched(1.0, 0.0);
+        let along = |photo: &str, ids: &dyn Fn(&str) -> bool| {
+            let mut seen = [false; 2];
+            for m in sizes.iter().filter(|m| ids(&m.id)) {
+                if self.note(&m.id).is_some_and(|n| n.photos.contains(photo)) {
+                    (0..2).for_each(|axis| seen[axis] |= runs_along(m, axis));
+                }
+            }
+            seen
+        };
+        let checked =
+            |id: &str| (fit.trusted.iter()).any(|&i| self.given.get(i).is_some_and(|g| g.id == id));
+        let photos: BTreeSet<&str> = (marked.sizes.values())
+            .flat_map(|n| n.photos.iter().map(String::as_str))
+            .collect();
+        let mut open = Vec::new();
+        for photo in photos {
+            let (can, done) = (along(photo, &|_| true), along(photo, &checked));
+            let any = marked
+                .sizes
+                .iter()
+                .any(|(id, n)| n.photos.contains(photo) && checked(id));
+            if can == [false; 2] && !any {
+                open.push(Check { photo, axis: None });
+            }
+            open.extend((0..2).filter(|&a| can[a] && !done[a]).map(|axis| Check {
+                photo,
+                axis: Some(axis),
+            }));
         }
         open
     }
@@ -601,7 +640,7 @@ impl ScanSession {
     /// size good enough to check the scale. The best are long for their error, which
     /// pins the scale, and run in clearly different directions, which exposes a
     /// stretched scan.
-    fn scale_questions(&self, sizes: &[Measurement], wants: &[Option<&str>]) -> Vec<Question> {
+    fn scale_questions(&self, sizes: &[Measurement], wants: &[Option<Check<'_>>]) -> Vec<Question> {
         let direction = |m: &Measurement| {
             let d = crate::math::sub(m.line[1], m.line[0]);
             crate::math::unit(d).unwrap_or_default()
@@ -617,17 +656,18 @@ impl ScanSession {
             .filter(|m| self.taped().iter().all(|t| t.id != m.id))
             .collect();
         open.sort_by(|a, b| (b.value_m / b.sigma_m).total_cmp(&(a.value_m / a.sigma_m)));
-        let from = |m: &Measurement, photo: &str| {
-            self.note(&m.id).is_some_and(|n| n.photos.contains(photo))
+        let meets = |m: &Measurement, c: &Check<'_>| {
+            self.note(&m.id).is_some_and(|n| n.photos.contains(c.photo))
+                && c.axis.is_none_or(|axis| runs_along(m, axis))
         };
         let mut out: Vec<Question> = Vec::new();
         let mut picked: Vec<&Measurement> = Vec::new();
         for want in wants {
-            if want.is_some_and(|p| picked.iter().any(|m| from(m, p))) {
+            if want.is_some_and(|c| picked.iter().any(|m| meets(m, &c))) {
                 continue;
             }
             let fits = |m: &&Measurement| match want {
-                Some(photo) => from(m, photo),
+                Some(check) => meets(m, check),
                 None => self.sharp(m),
             };
             let fresh = |m: &&Measurement| {
@@ -649,7 +689,7 @@ impl ScanSession {
                 measurement_id: m.id.clone(),
                 prompt: ask(m),
                 why: match want {
-                    Some(photo) => format!("This checks photo {photo}."),
+                    Some(Check { photo, .. }) => format!("This checks photo {photo}."),
                     None => "This sets the scale of the whole map.".into(),
                 },
                 urgency: 1.0,

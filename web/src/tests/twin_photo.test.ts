@@ -1,9 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { floorChecks } from "@/twin/app";
 import { DEMOS, layoutOf } from "@/twin/demos";
 import { addPhoto, addThing, closeClear, type Draft, dropThing, emptyDraft, floorCorners, grab, move, nextHint, placeOf, tap, toScan } from "@/twin/marks";
 import { project, SAMPLE_RECT, SAMPLE_VIEW, sampleOf } from "@/twin/sample";
-import type { Measurement, P2, TwinState } from "@/twin/types";
+import type { P2 } from "@/twin/types";
 
 const photo = { url: "x", width: 1280, height: 960 };
 const start = addPhoto(emptyDraft, photo);
@@ -113,18 +112,5 @@ describe("the made-up photo", () => {
     }
     expect(SAMPLE_RECT.max[0] - SAMPLE_RECT.min[0]).toBe(2);
     expect(sample.tape["station:leak_test_rig:height"]).toBe(1.7);
-  });
-});
-
-describe("checks of a photo along the floor", () => {
-  const m = (id: string, kind: string, value_m: number, to: P2, state = "raw") => ({ id, kind, subject: "s", value_m, line: [[0, 0, 0], [...to, 0]], status: { state } }) as unknown as Measurement;
-  const site = (measurements: Measurement[], kind = "camera_model") =>
-    ({ sizes_confirmed: true, measurements, layout: { provenance: { kind } } }) as unknown as TwinState;
-
-  it("asks for the longest size in each direction that no tape has touched", () => {
-    const all = [m("h", "station_height", 1.7, [0, 0], "corrected"), m("x1", "station_length", 1.3, [1.3, 0]), m("x2", "gap_width", 2.1, [2.1, 0]), m("y1", "station_width", 0.9, [0, 0.9])];
-    expect(floorChecks(site(all)).map((q) => q.measurement_id)).toEqual(["x2", "y1"]);
-    expect(floorChecks(site([...all, m("y2", "station_length", 0.4, [0, 0.4], "corrected")])).map((q) => q.measurement_id)).toEqual(["x2"]);
-    expect(floorChecks(site(all, "simulated"))).toEqual([]);
   });
 });

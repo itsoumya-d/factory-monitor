@@ -13,7 +13,7 @@ use site_scan::camera::Distortion;
 use site_scan::marks::{
     DoorMark, HeightMark, Lens, MarkError, MarkedScan, Photo, PhotoScan, ThingMark,
 };
-use site_scan::math::{Rng, median, quantile};
+use site_scan::math::{Rng, median, quantile, sub};
 use site_scan::measure::measure;
 use site_scan::scene::{Scene, SceneBox, bottling_plant, truth_layout, workshop};
 use site_scan::session::{Answer, Blocker, ConfirmedLayout, ScanSession, SessionError};
@@ -497,7 +497,7 @@ fn clean_taps_give_back_the_scene() {
 }
 
 #[test]
-fn one_photo_and_one_more_taped_length_are_enough_for_a_small_area() {
+fn one_photo_and_a_taped_length_each_way_are_enough_for_a_small_area() {
     let truth = true_sizes(&workshop());
     let gap = "bench_2~ready_rack";
     let (mut accepted, mut too_high) = (0, 0);
@@ -520,16 +520,21 @@ fn one_photo_and_one_more_taped_length_are_enough_for_a_small_area() {
         assert_eq!(session.holdout_error(), None);
         assert_eq!(
             session.finalise().unwrap_err()[0],
-            Blocker::NeedMoreLengths { have: 1, need: 2 }
+            Blocker::NeedMoreLengths { have: 1, need: 3 }
         );
         let asked = session.questions(&[0.9, 1.4]);
-        assert_eq!(asked.len(), 1, "{asked:?}");
-        assert!(!asked[0].measurement_id.starts_with("reference"));
-        let picked = size(&sizes, &asked[0].measurement_id);
-        assert!(sigma_share(picked) < 0.05);
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        let along = [0, 1].map(|i| {
+            assert!(!asked[i].measurement_id.starts_with("reference"));
+            let picked = size(&sizes, &asked[i].measurement_id);
+            assert!(sigma_share(picked) < 0.05);
+            let d = sub(picked.line[1], picked.line[0]);
+            d[0].abs() > d[1].abs()
+        });
+        assert_ne!(along[0], along[1], "{asked:?}");
 
         let (taped, done) = answer_all(&mut session, &truth);
-        assert_eq!(taped, 1);
+        assert_eq!(taped, 2);
         // The one independent check: what the photo made of a length it wasn't told.
         holdout.push(session.holdout_error().unwrap());
         match done {
@@ -567,8 +572,8 @@ fn three_cameras_make_a_whole_workshop_that_robots_may_be_planned_on() {
             .unwrap();
         let mut session = read.session();
         let (taped, done) = answer_all(&mut session, &truth);
-        // One check for each photo, fewer where a gap was seen from two.
-        assert!((2..=3).contains(&taped), "{taped}");
+        // A check each way for each photo, fewer where a size was seen from two.
+        assert!((4..=6).contains(&taped), "{taped}");
         let done = done.unwrap();
         let sizes = done.measurements();
         assert_eq!(size(sizes, "room:length").value_m, 10.0);
@@ -636,7 +641,38 @@ fn a_wrong_check_length_is_blocked() {
         assert!(asked[0].prompt.contains("marks on the floor"));
     }
     session.answer(&id, Answer::Measured(right)).unwrap();
-    assert!(session.finalise().is_ok());
+    let (_, done) = answer_all(&mut session, &true_sizes(&workshop()));
+    assert!(done.is_ok());
+}
+
+#[test]
+fn a_side_typed_three_times_too_long_is_never_planned_on() {
+    // The photo can hide it: a lens of 25 degrees makes a floor three times as deep
+    // look the same. A height, or a length the other way, then still fits.
+    let scene = hall_with_a_crate(5.0);
+    let truth = true_sizes(&scene);
+    // Straight along the rectangle, which tells least about the lens.
+    let floor = rectangle([3.2, 2.8, 5.2, 4.4]);
+    let shot = aim("aisle", [0.3, 3.6, 2.3], 0.0, 22.0, 70.0, &floor);
+    let mut got_past_the_photo = 0;
+    for (axis, factor) in [(0, 3.0), (0, 1.0 / 3.0), (1, 3.0), (1, 1.0 / 3.0)] {
+        for seed in 0..10 {
+            let shots = std::slice::from_ref(&shot);
+            let mut p = scan(&scene, shots, Lens::Unknown, REAL, &mut Rng::new(seed));
+            p.hall = None;
+            let from = p.photos[0].floor_marks[0].floor_m[axis];
+            for m in &mut p.photos[0].floor_marks {
+                m.floor_m[axis] = from + factor * (m.floor_m[axis] - from);
+            }
+            let Ok(read) = p.read() else { continue };
+            got_past_the_photo += 1;
+            let (_, done) = answer_all(&mut read.session(), &truth);
+            let blockers = done.err().expect("planned on a stretched map");
+            assert!(!disputed(&blockers).is_empty(), "{blockers:?}");
+        }
+    }
+    println!("{got_past_the_photo} of 40 got past the photo");
+    assert!(got_past_the_photo > 0, "nothing was tried");
 }
 
 #[test]
@@ -1222,7 +1258,7 @@ fn marks_and_sessions_survive_being_stored() {
     let truth = true_sizes(&workshop());
     let (_, done) = answer_all(&mut session, &truth);
     let (taped, again) = answer_all(&mut back, &truth);
-    assert_eq!(taped, 1);
+    assert_eq!(taped, 2);
     same(done.unwrap().measurements(), again.unwrap().measurements());
 
     // A session from before photos could be marked still opens.

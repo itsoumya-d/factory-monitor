@@ -117,31 +117,10 @@ function write(v: Saved | null) {
 
 export const fromPhoto = (site: TwinState | null) => site?.layout.provenance.kind === "camera_model";
 
-/**
- * A taped side that was typed wrong stretches a photo in one direction, and the height
- * that the engine asks for hardly shows it. So the longest size in each direction of
- * the floor is asked too, until one of that direction has been checked.
- */
-export function floorChecks(site: TwinState): Question[] {
-  if (!fromPhoto(site) || !site.sizes_confirmed) return [];
-  const best: (Measurement | null)[] = [null, null];
-  const known = [false, false];
-  for (const m of site.measurements) {
-    if (!["station_length", "station_width", "gap_width"].includes(m.kind)) continue;
-    const [a, b] = m.line;
-    const axis = Math.abs(b[0] - a[0]) >= Math.abs(b[1] - a[1]) ? 0 : 1;
-    if (m.status.state === "corrected" || m.status.state === "confirmed") known[axis] = true;
-    else if (m.value_m > (best[axis]?.value_m ?? 0)) best[axis] = m;
-  }
-  return best.flatMap((m, axis) => (m && !known[axis] ? [{ measurement_id: m.id, prompt: "", why: FLOOR_CHECK, urgency: 1 }] : []));
-}
-
-export const FLOOR_CHECK = "A height alone doesn't show whether both sides of your tape were typed right.";
-
 /** Questions that are still open, the ones that set the scale first. */
 export function openQuestions(s: AppState): Question[] {
   if (!s.site) return [];
-  return [...floorChecks(s.site), ...s.site.questions].filter((q) => !s.skipped.includes(q.measurement_id));
+  return s.site.questions.filter((q) => !s.skipped.includes(q.measurement_id));
 }
 
 export const isScale = (q: Question) => /^(room:length|room:width|reference:)/.test(q.measurement_id);
