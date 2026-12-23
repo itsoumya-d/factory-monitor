@@ -84,6 +84,33 @@ jobs:
       - uses: swatinem/rust-cache@v2
       - name: Compile the spatial-studio wasm shell
         run: cargo check --target wasm32-unknown-unknown -p spatial-studio-ui
+      - name: Compile the factory twin for the browser
+        run: cargo check --target wasm32-unknown-unknown -p twin-wasm
+
+  # The real person detector on a real recording. The other jobs need neither.
+  vision:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install ffmpeg and ONNX Runtime
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install onnxruntime==1.32.0
+          echo "ORT_DYLIB_PATH=$(python -c 'import glob, os, onnxruntime as o; print(glob.glob(os.path.join(os.path.dirname(o.__file__), "capi", "libonnxruntime.so.*"))[0])')" >> "$GITHUB_ENV"
+      - run: scripts/fetch_models.sh --with-test-video
+      - run: cargo clippy -p floor-watch -p inference-engine --all-targets --features floor-watch/run,inference-engine/onnx -- -D warnings -W clippy::unwrap_used
+      - run: cargo test -p inference-engine --features onnx
+      - name: Watch a yard for 80 seconds and compare with a count by eye
+        run: |
+          cargo run --release -p floor-watch --features run -- run --source models/vtest.avi --model models/yolox_s.onnx --areas crates/floor-watch/examples/yard.json --report report.json --start 2026-12-23T10:00:00+05:30
+          python -c "import json; m=json.load(open('report.json'))['whole_view']['people_minutes']; print(m); assert 7.5 < m < 9, m"
 
   web:
     runs-on: ubuntu-latest
@@ -102,6 +129,15 @@ jobs:
       - run: npm run typecheck
       - run: npm run test
       - run: npm run build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen@0.2.129
+      - name: Build the factory twin's engine for the browser
+        run: npm run twin:engine
       - run: npx playwright install chromium
       - run: npx playwright test
       - if: failure()

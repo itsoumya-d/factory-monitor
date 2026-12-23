@@ -1,0 +1,25 @@
+[package]
+name = "robot-planner"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["serde"]
+serde = ["dep:serde", "dep:serde_json", "site-scan/serde"]
+
+[dependencies]
+site-scan = { path = "../site-scan", version = "0.1.0", default-features = false }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

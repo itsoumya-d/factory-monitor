@@ -1,0 +1,38 @@
+[package]
+name = "floor-watch"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Counts people-minutes per area from a camera, raises alerts and writes a daily report"
+
+[features]
+default = []
+# The `floor-watch` program: real camera, real model.
+run = ["inference-engine/onnx"]
+
+[[bin]]
+name = "floor-watch"
+required-features = ["run"]
+
+[dependencies]
+common-types = { path = "../common-types", version = "0.1.0" }
+compliance-guard = { path = "../compliance-guard", version = "0.1.0" }
+inference-engine = { path = "../inference-engine", version = "0.1.0" }
+ingestion-cctv = { path = "../ingestion-cctv", version = "0.1.0" }
+site-scan = { path = "../site-scan", version = "0.1.0" }
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"

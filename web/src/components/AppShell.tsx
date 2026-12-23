@@ -7,6 +7,7 @@ import { useLive } from "@/lib/live";
 
 const NAV = [
   { href: "/dashboard", label: "Live ops" },
+  { href: "/twin", label: "Factory twin" },
   { href: "/audit", label: "Corrections" },
   { href: "/reports", label: "Reports" },
   { href: "/review", label: "Review" },
@@ -31,16 +32,16 @@ export default function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
-      <header className="flex items-center gap-6 border-b border-zinc-800 px-4 py-2">
+      <header className="flex items-center gap-4 border-b border-zinc-800 px-4 py-2 sm:gap-6">
         <Link href="/dashboard" className="font-semibold tracking-tight">
           Shado
         </Link>
-        <nav className="flex gap-4 text-sm">
+        <nav className="flex min-w-0 gap-1 overflow-x-auto text-sm sm:gap-4">
           {NAV.map((n) => (
             <Link
               key={n.href}
               href={n.href}
-              className={`px-2 py-1 rounded ${
+              className={`shrink-0 rounded px-2 py-1 whitespace-nowrap ${
                 pathname === n.href ? "bg-lime-500 text-zinc-950 font-medium" : "text-zinc-300 hover:bg-zinc-900"
               }`}
             >

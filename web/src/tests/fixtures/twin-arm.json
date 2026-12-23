@@ -1,0 +1,47 @@
+{
+  "concept": {
+    "mobile": false,
+    "links": [{"name": "base"},{"name": "carriage"},{"name": "inner_arm"},{"name": "outer_arm"},{"name": "gripper"},{"name": "tool"}],
+    "joints": [
+      {"axis": [0,0,1],"child": "carriage","kind": "prismatic","lower": 0,"name": "lift","origin": [0.3,0,0.87],"parent": "base","upper": 1.59},
+      {"axis": [0,0,1],"child": "inner_arm","kind": "revolute","lower": -2.321288,"name": "shoulder","origin": [0,0,0],"parent": "carriage","upper": 2.321288},
+      {"axis": [0,0,1],"child": "outer_arm","kind": "revolute","lower": 0.261799,"name": "elbow","origin": [0.849314,0,-0.18],"parent": "inner_arm","upper": 2.617994},
+      {"axis": [0,0,1],"child": "gripper","kind": "revolute","lower": -3.141593,"name": "wrist","origin": [0.849314,0,0],"parent": "outer_arm","upper": 3.141593},
+      {"axis": [0,0,1],"child": "tool","kind": "fixed","lower": 0,"name": "tool_mount","origin": [0,0,-0.25],"parent": "gripper","upper": 0}
+    ]
+  },
+  "cases": [
+    {"q": [0.0,0.0,1.439897,0.0], "links": [
+      {"name": "base","xyz": [0.0,0.0,0.0],"yaw": 0.0},
+      {"name": "carriage","xyz": [0.3,0.0,0.87],"yaw": 0.0},
+      {"name": "inner_arm","xyz": [0.3,0.0,0.87],"yaw": 0.0},
+      {"name": "outer_arm","xyz": [1.149314,0.0,0.69],"yaw": 1.439897},
+      {"name": "gripper","xyz": [1.260172,0.842048,0.69],"yaw": 1.439897},
+      {"name": "tool","xyz": [1.260172,0.842048,0.44],"yaw": 1.439897}
+    ]},
+    {"q": [0.795,-1.392773,2.382374,1.570796], "links": [
+      {"name": "base","xyz": [0.0,0.0,0.0],"yaw": 0.0},
+      {"name": "carriage","xyz": [0.3,0.0,1.665],"yaw": 0.0},
+      {"name": "inner_arm","xyz": [0.3,0.0,1.665],"yaw": -1.392773},
+      {"name": "outer_arm","xyz": [0.450401,-0.835891,1.485],"yaw": 0.989602},
+      {"name": "gripper","xyz": [0.916694,-0.126028,1.485],"yaw": 2.560398},
+      {"name": "tool","xyz": [0.916694,-0.126028,1.235],"yaw": 2.560398}
+    ]},
+    {"q": [1.59,2.089159,0.497419,-1.068142], "links": [
+      {"name": "base","xyz": [0.0,0.0,0.0],"yaw": 0.0},
+      {"name": "carriage","xyz": [0.3,0.0,2.46],"yaw": 0.0},
+      {"name": "inner_arm","xyz": [0.3,0.0,2.46],"yaw": 2.089159},
+      {"name": "outer_arm","xyz": [-0.1208,0.737741,2.28],"yaw": 2.586578},
+      {"name": "gripper","xyz": [-0.842626,1.185292,2.28],"yaw": 1.518436},
+      {"name": "tool","xyz": [-0.842626,1.185292,2.03],"yaw": 1.518436}
+    ]},
+    {"q": [0.4929,0.928515,1.72264,-3.141593], "links": [
+      {"name": "base","xyz": [0.0,0.0,0.0],"yaw": 0.0},
+      {"name": "carriage","xyz": [0.3,0.0,1.3629],"yaw": 0.0},
+      {"name": "inner_arm","xyz": [0.3,0.0,1.3629],"yaw": 0.928515},
+      {"name": "outer_arm","xyz": [0.808759,0.680073,1.1829],"yaw": 2.651155},
+      {"name": "gripper","xyz": [0.059556,1.08011,1.1829],"yaw": -0.490438},
+      {"name": "tool","xyz": [0.059556,1.08011,0.9329],"yaw": -0.490438}
+    ]}
+  ]
+}

@@ -39,3 +39,7 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# factory twin: the page and the engine from scripts/build-twin-demo.mjs
+/dist-twin/
+/public/twin/

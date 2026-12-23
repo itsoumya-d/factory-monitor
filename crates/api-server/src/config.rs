@@ -3,6 +3,7 @@
 //! struct is pure data so tests can build it directly.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -17,6 +18,12 @@ pub struct Config {
     pub daily_usd_cap: f64,
     pub ws_capacity: usize,
     pub request_timeout_ms: u64,
+    /// Planning robots and simulating a day of a large plant take longer than
+    /// any other request.
+    pub twin_timeout_ms: u64,
+    /// The factory twin is kept here, shared with `shado-twin mcp`. In memory
+    /// only when unset.
+    pub twin_file: Option<PathBuf>,
     pub body_cap_bytes: usize,
     /// Calibration/ROI editor is a JSON drawing surface, not a frame dump.
     pub roi_body_cap_bytes: usize,
@@ -34,6 +41,8 @@ impl Default for Config {
             daily_usd_cap: 15.0,
             ws_capacity: 4096,
             request_timeout_ms: 10_000,
+            twin_timeout_ms: 120_000,
+            twin_file: None,
             body_cap_bytes: 10 * 1024 * 1024,
             roi_body_cap_bytes: 2 * 1024 * 1024,
             allowed_origin: "http://localhost:3000".to_string(),
@@ -70,6 +79,9 @@ impl Config {
             cfg.daily_usd_cap = cap
                 .parse::<f64>()
                 .map_err(|_| format!("SHADO_DAILY_USD_CAP not a number: {cap}"))?;
+        }
+        if let Some(file) = std::env::var_os("SHADO_TWIN_FILE") {
+            cfg.twin_file = Some(file.into());
         }
         if let Ok(origin) = std::env::var("SHADO_ALLOW_ORIGIN") {
             cfg.allowed_origin = origin;

@@ -14,6 +14,12 @@ members = [
     "crates/edge-core-rs",
     "crates/universal-bridge-rs",
     "crates/spatial-studio-ui",
+    "crates/site-scan",
+    "crates/robot-planner",
+    "crates/robot-programs",
+    "crates/floor-watch",
+    "crates/factory-twin",
+    "crates/twin-wasm",
 ]
 
 [workspace.package]
@@ -68,3 +74,14 @@ proptest = "1"
 insta = { version = "1", features = ["yaml"] }
 criterion = { version = "0.5", features = ["html_reports"] }
 mock-instant = "0.3"
+
+# The scan, the planner and the shift simulator are number crunching: the
+# tests take minutes instead of seconds without this.
+[profile.dev.package.site-scan]
+opt-level = 2
+[profile.dev.package.robot-planner]
+opt-level = 2
+[profile.dev.package.robot-programs]
+opt-level = 2
+[profile.dev.package.factory-twin]
+opt-level = 2

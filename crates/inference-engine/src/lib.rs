@@ -11,6 +11,9 @@ pub mod preproc;
 pub mod ring;
 pub mod tracker;
 pub mod vector_index;
+pub mod yolox;
+#[cfg(feature = "onnx")]
+pub mod yolox_ort;
 pub mod zones;
 
 pub use aligner::{
@@ -27,6 +30,8 @@ pub use preproc::{DEFAULT_TARGET, LetterboxPlan, ModelFamily, NormalizedTensor, 
 pub use ring::{HardNegativeRecord, HardNegativeRing, NegativePriority, PromotionState};
 pub use tracker::{ByteTracker, TrackParams, TrackState, TrackedBox, iou_xyxy};
 pub use vector_index::VectorIndex;
+#[cfg(feature = "onnx")]
+pub use yolox_ort::YoloxDetector;
 pub use zones::{
     CountLine, CountableClass, CrossDir, LineCrossCounter, LineCrossOutcome, MaskPolygon,
     TrackMotion, ZoneRois, segments_intersect,

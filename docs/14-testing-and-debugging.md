@@ -15,7 +15,7 @@ This document is owned by the **`test-debug` branch**. Nothing merges to `main` 
 
 - Time: inject `Clock` trait (mock-instant) — no `Utc::now()` in unit paths; real time only at binary edge & PTP shim behind trait.
 - Sources: `SourceAdapter` fake with fixed seeds; `ReplayCsi` + file-backed RTSP/H.264 fixtures.
-- Vision: model is **mocked with a scripted detector** (`MockDetector` returns hand-authored boxes per fixture frame) — real ONNX tests run separately (`heavy` feature) on GPU CI.
+- Vision: package counting is **mocked with a scripted detector** (`ScriptedVisionDetector` returns hand-authored boxes per fixture frame). The YOLOX person detector runs for real in the `vision` CI job (features `onnx` and `run`), on a CPU.
 - Reward math: golden tests with `insta` snapshots.
 
 ## 3. Fixture corpus (committed under `fixtures/`)

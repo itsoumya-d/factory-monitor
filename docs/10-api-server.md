@@ -34,13 +34,14 @@ GET  /api/v1/labeling/queue                  auto-label review queue
 POST /api/v1/labeling/{frame_id}/approve     -> COCO export mark
 
 # Admin
+POST /api/v1/twin/{method}                  factory twin, see docs/18 → { ok } or { error: "a sentence for the owner" }
 POST /api/v1/admin/models/hot-swap           admin only
 POST /api/v1/admin/nightly/run               manual trigger of nightly pipeline
 ```
 
 ## 2. Middleware stack
 
-`tower-http` TraceId → `tracing` JSON logs; `ValidateRequest` (jsonschema on bodies); HMAC signer for outbound webhooks; per-route rate limit; request timeout 10 s; body cap 10 MB (except `/api/v1/calibration/rois` 2 MB); CORS allow dashboard origin; static passthrough of `/api/docs` (utoipa/Swagger).
+`tower-http` TraceId → `tracing` JSON logs; `ValidateRequest` (jsonschema on bodies); HMAC signer for outbound webhooks; per-route rate limit; request timeout 10 s (`/api/v1/twin` 120 s); body cap 10 MB (except `/api/v1/calibration/rois` 2 MB); CORS allow dashboard origin; static passthrough of `/api/docs` (utoipa/Swagger).
 
 ## 3. WebSocket fan-out
 

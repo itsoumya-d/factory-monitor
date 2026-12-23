@@ -8,7 +8,9 @@
     "start": "next start",
     "lint": "eslint src",
     "test": "vitest run",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "twin:build": "node scripts/build-twin-demo.mjs",
+    "twin:engine": "node scripts/build-twin-demo.mjs --engine"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.104.4",
@@ -17,6 +19,7 @@
     "react": "19.1.0",
     "react-dom": "19.1.0",
     "recharts": "^3.10.1",
+    "three": "0.187.0",
     "zustand": "^5.0.15"
   },
   "devDependencies": {
@@ -27,6 +30,7 @@
     "@types/node": "^24.19.2",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "@types/three": "0.187.0",
     "@vitejs/plugin-react": "^6.1.2",
     "eslint": "^9",
     "eslint-config-next": "15.5.28",

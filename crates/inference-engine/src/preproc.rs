@@ -10,19 +10,22 @@ use common_types::{CameraId, FrameView, PixelFormat};
 use crate::error::InferenceError;
 
 /// Normalization constants per model family (docs/07 §2 "constants per model
-/// family"). All produce a CHW `f32` buffer with RGB channel order.
+/// family"). All produce a CHW `f32` buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelFamily {
     /// YOLO-style: `x/255`, RGB.
     Rgb01,
     /// RF-DETR-style ImageNet stats in u8 space: `(x - mean) / std`, RGB.
     ImageNet,
+    /// Megvii YOLOX: raw 0-255 values in **BGR** order, image in the top-left
+    /// corner of the padded square instead of the middle.
+    Yolox,
 }
 
 impl ModelFamily {
     const fn mean_u8(self) -> [f32; 3] {
         match self {
-            Self::Rgb01 => [0.0; 3],
+            Self::Rgb01 | Self::Yolox => [0.0; 3],
             Self::ImageNet => [124.0, 117.0, 104.0],
         }
     }
@@ -31,6 +34,7 @@ impl ModelFamily {
         match self {
             Self::Rgb01 => [1.0 / 255.0; 3],
             Self::ImageNet => [1.0 / 58.4, 1.0 / 57.1, 1.0 / 57.4],
+            Self::Yolox => [1.0; 3],
         }
     }
 }
@@ -48,7 +52,7 @@ pub const MAX_SOURCE_PIXELS: u64 = 12_400_000;
 pub struct LetterboxPlan {
     pub target: (u32, u32),
     pub scale: f32,
-    /// Centered content rect in target pixel coordinates.
+    /// Content rect in target pixel coordinates.
     pub x0: u32,
     pub y0: u32,
     pub content_w: u32,
@@ -75,6 +79,15 @@ impl LetterboxPlan {
             content_w,
             content_h,
         })
+    }
+
+    /// Same scale, but the picture sits in the top-left corner.
+    fn anchored_top_left(self) -> Self {
+        Self {
+            x0: 0,
+            y0: 0,
+            ..self
+        }
     }
 
     /// Map a detection box in padded-target pixel coords back to the source
@@ -246,19 +259,23 @@ fn bilinear(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> 
     out
 }
 
-/// Full preprocess pipeline: validate → RGB → bilinear letterbox → gray pad →
-/// normalize → CHW f32.
+/// Full preprocess pipeline: validate → channel planes → bilinear letterbox →
+/// gray pad → normalize → CHW f32.
 pub fn preprocess(
     frame: &FrameView,
     family: ModelFamily,
     target: (u32, u32),
 ) -> Result<NormalizedTensor, InferenceError> {
-    let src = planes_of(frame)?;
-    let plan = LetterboxPlan::compute((frame.width, frame.height), target).ok_or(
+    let mut src = planes_of(frame)?;
+    let mut plan = LetterboxPlan::compute((frame.width, frame.height), target).ok_or(
         InferenceError::EmptyFrame {
             camera: frame.camera_id.clone(),
         },
     )?;
+    if family == ModelFamily::Yolox {
+        src.planes.swap(0, 2);
+        plan = plan.anchored_top_left();
+    }
     let means = family.mean_u8();
     let inv_stds = family.inv_std();
 
@@ -377,6 +394,41 @@ mod tests {
         assert!(out.channel(1, 1, 2).abs() < 1e-4);
         assert!(out.channel(2, 1, 2).abs() < 1e-4);
         assert!(out.channel(0, 0, 0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn yolox_keeps_bgr_and_raw_values_and_pads_right_and_below() {
+        // Wide frame: content fills the top half, padding is below.
+        let f = uniform_bgr(8, 4, 10, 20, 250);
+        let out = preprocess(&f, ModelFamily::Yolox, (8, 8)).unwrap();
+        assert_eq!((out.plan.x0, out.plan.y0), (0, 0));
+        assert_eq!(out.channel(0, 0, 0), 10.0, "first plane is blue");
+        assert_eq!(out.channel(1, 3, 7), 20.0);
+        assert_eq!(out.channel(2, 0, 7), 250.0, "last plane is red, 0-255");
+        for c in 0..3 {
+            assert_eq!(out.channel(c, 4, 0), 114.0);
+            assert_eq!(out.channel(c, 7, 7), 114.0);
+        }
+        // Tall frame: padding is on the right.
+        let tall = preprocess(&uniform_bgr(4, 8, 1, 2, 3), ModelFamily::Yolox, (8, 8)).unwrap();
+        assert_eq!(tall.channel(0, 7, 3), 1.0);
+        assert_eq!(tall.channel(0, 0, 4), 114.0);
+    }
+
+    #[test]
+    fn bgrx_and_bgr_give_the_same_tensor() {
+        let bgr = frame("cam", 2, 1, PixelFormat::Bgr8, vec![1, 2, 3, 4, 5, 6]);
+        let bgrx = frame(
+            "cam",
+            2,
+            1,
+            PixelFormat::Bgrx8,
+            vec![1, 2, 3, 99, 4, 5, 6, 99],
+        );
+        assert_eq!(
+            preprocess(&bgr, ModelFamily::Yolox, (4, 4)).unwrap(),
+            preprocess(&bgrx, ModelFamily::Yolox, (4, 4)).unwrap()
+        );
     }
 
     #[test]
